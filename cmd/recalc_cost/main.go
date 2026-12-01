@@ -14,13 +14,28 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-// 新单价（USD / 1M tokens）。本次只修正 deepseek-flash 的 cache 价（0.02 → 0.004），
-// 其余模型价格未变，历史值一律不动（避免口径漂移）。
-var prices = map[string]struct{ In, Out, Cache float64 }{
-	"deepseek-flash": {0.02, 1.00, 0.004},
+// 官方单价（人民币元 / 1M tokens），对应各厂商官方定价页。
+// deepseek-flash 取高峰档（谷时为其一半）；glm-5.3-flash 与 qwen3.8-flash 为 128K 内标准价，
+// 千问缓存价官方未公布绝对值，按隐式缓存规则（输入价 20%）推算。
+// 系统内部按「美元 × USDCNY」计算，故此处先除以汇率再参与计算。
+var officialCNY = map[string]struct{ In, Out, Cache float64 }{
+	"deepseek-flash": {2.00, 8.00, 0.040},
+	"glm-5.3-flash":  {0.80, 2.80, 0.230},
+	"qwen3.8-flash":  {0.15, 1.50, 0.030},
 }
 
 const usdCNY = 6.6619
+
+// prices 由官方人民币价换算为配置里的美元口径。
+var prices = func() map[string]struct{ In, Out, Cache float64 } {
+	out := make(map[string]struct{ In, Out, Cache float64 }, len(officialCNY))
+	for k, v := range officialCNY {
+		out[k] = struct{ In, Out, Cache float64 }{
+			v.In / usdCNY, v.Out / usdCNY, v.Cache / usdCNY,
+		}
+	}
+	return out
+}()
 
 func normalizeModel(m string) string {
 	m = strings.ToLower(strings.TrimSpace(m))
