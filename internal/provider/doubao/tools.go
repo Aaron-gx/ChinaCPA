@@ -1,6 +1,8 @@
 package doubao
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -196,6 +198,135 @@ func sanitizeAgentSystemBoilerplate(sys string) string {
 		}
 	}
 	return strings.Join(paras, "\n\n")
+}
+
+// splitLeadingSystemMessages 拆分前导 system/developer 消息与后续对话轮次切片（不做过滤跳项，保证下标稳定）。
+func splitLeadingSystemMessages(messages []chatMessage) (leadingSys []chatMessage, convTurns []chatMessage) {
+	i := 0
+	for i < len(messages) && (messages[i].Role == "system" || messages[i].Role == "developer") {
+		i++
+	}
+	return messages[:i], messages[i:]
+}
+
+// deriveLocalSessionKey 当上层未传显式 sessionKey 时，根据前导 system + 首条 user 消息计算稳定会话指纹。
+func deriveLocalSessionKey(messages []chatMessage) string {
+	sysMsgs, convTurns := splitLeadingSystemMessages(messages)
+	var firstUser string
+	for _, m := range convTurns {
+		if m.Role == "" || m.Role == "user" {
+			firstUser = strings.TrimSpace(flattenContent(m.Content))
+			if firstUser != "" {
+				break
+			}
+		}
+	}
+	if firstUser == "" {
+		return ""
+	}
+	var sysBuf strings.Builder
+	for _, sm := range sysMsgs {
+		if t := strings.TrimSpace(flattenContent(sm.Content)); t != "" {
+			sysBuf.WriteString(t)
+			sysBuf.WriteByte('\n')
+		}
+	}
+	sum := sha256.Sum256([]byte("doubao:conv:" + sysBuf.String() + "\x00" + firstUser))
+	return "dbconv:" + hex.EncodeToString(sum[:16])
+}
+
+// firstUserAnchor 提取首条用户消息前 256 个字符作为同一会话连续性校验锚点。
+func firstUserAnchor(convTurns []chatMessage) string {
+	for _, m := range convTurns {
+		if m.Role == "" || m.Role == "user" {
+			t := strings.TrimSpace(flattenContent(m.Content))
+			rs := []rune(t)
+			if len(rs) > 256 {
+				return string(rs[:256])
+			}
+			return t
+		}
+	}
+	return ""
+}
+
+// buildDeltaPrompt 为「同会话续接模式（conversation_id 已存在）」构造本轮增量消息文本：
+//   - 上游会话已在首轮包含 System 与完整 <tools> 协议定义，续接轮仅发送新增的用户提问或工具执行结果；
+//   - 若首轮未带 tools 而中途首次开启 tools，自动补注一次 <tools> 定义。
+func buildDeltaPrompt(deltaTurns []chatMessage, tools []chatTool, toolChoice json.RawMessage, toolsAlreadyInjected bool, allMessages []chatMessage) (prompt string, injectedTools bool) {
+	useTools := toolsEnabled(tools, toolChoice)
+	_, forcedHint := parseToolChoiceHint(toolChoice)
+	needInjectTools := useTools && !toolsAlreadyInjected
+
+	// 最常见的多轮普通追问：仅 1 条新 user 消息且无需首次补注 <tools>
+	if !needInjectTools && len(deltaTurns) == 1 && (deltaTurns[0].Role == "" || deltaTurns[0].Role == "user") && len(deltaTurns[0].ToolCalls) == 0 {
+		text := strings.TrimSpace(flattenContent(deltaTurns[0].Content))
+		if text == "" {
+			text = "继续"
+		}
+		if forcedHint != "" {
+			text += "\n" + forcedHint
+		}
+		return middleTruncateRunes(text, maxDoubaoPromptRunes, "内容过长已截断"), useTools || toolsAlreadyInjected
+	}
+
+	var parts []string
+	if needInjectTools {
+		parts = append(parts, renderToolInstructionForMessages(tools, toolChoice, allMessages))
+	}
+
+	hasToolResult := false
+	for _, m := range deltaTurns {
+		text := flattenContent(m.Content)
+		switch m.Role {
+		case "system", "developer":
+			if t := strings.TrimSpace(sanitizeAgentSystemBoilerplate(text)); t != "" {
+				parts = append(parts, "[System Reminder]:\n"+t)
+			}
+		case "tool":
+			hasToolResult = true
+			id := strings.TrimSpace(m.ToolCallID)
+			name := strings.TrimSpace(m.Name)
+			header := "Tool Result"
+			switch {
+			case name != "" && id != "" && name != id:
+				header = fmt.Sprintf("Tool Result (tool=%s, id=%s)", name, id)
+			case id != "":
+				header = fmt.Sprintf("Tool Result (id=%s)", id)
+			case name != "":
+				header = fmt.Sprintf("Tool Result (tool=%s)", name)
+			}
+			parts = append(parts, header+":\n"+text)
+		case "assistant":
+			if t := strings.TrimSpace(text); t != "" {
+				parts = append(parts, "Assistant:\n"+t)
+			}
+		default:
+			if t := strings.TrimSpace(text); t != "" {
+				if len(deltaTurns) == 1 && !hasToolResult {
+					parts = append(parts, t)
+				} else {
+					parts = append(parts, "User:\n"+t)
+				}
+			}
+		}
+	}
+
+	if hasToolResult && useTools {
+		cue := "Continue based on the tool result(s) above. When calling another tool, output ONLY `<tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>`; otherwise reply directly to the user."
+		if forcedHint != "" {
+			cue += forcedHint
+		}
+		parts = append(parts, cue)
+	} else if forcedHint != "" {
+		parts = append(parts, strings.TrimSpace(forcedHint))
+	}
+
+	joined := strings.TrimSpace(strings.Join(parts, "\n\n"))
+	if joined == "" {
+		joined = "继续"
+	}
+	return middleTruncateRunes(joined, maxDoubaoPromptRunes, "内容过长已截断"), useTools || toolsAlreadyInjected
 }
 
 // isMultiTurnMessages 判断请求是否包含历史助手/工具往返或多条用户轮次。

@@ -23,10 +23,10 @@ type Scheduler struct {
 	st   *store.Store
 
 	// 定时签到、导入账号和面板按钮共用同一账号的在途操作。
-	checkinMu     sync.Mutex
-	checkins      map[[2]string]*checkinFlight
-	lastRetry     map[[2]string]time.Time
-	lastTokenDay  string
+	checkinMu       sync.Mutex
+	checkins        map[[2]string]*checkinFlight
+	lastAttemptHour map[[2]string]string
+	lastTokenDay    string
 	lastQuotaTick time.Time
 	quit          chan struct{}
 	stopOnce      sync.Once
@@ -40,12 +40,12 @@ type checkinFlight struct {
 // New 构造。
 func New(cfg *config.Config, p *pool.Pool, st *store.Store) *Scheduler {
 	return &Scheduler{
-		cfg:      cfg,
-		pool:     p,
-		st:        st,
-		checkins:  map[[2]string]*checkinFlight{},
-		lastRetry: map[[2]string]time.Time{},
-		quit:      make(chan struct{}),
+		cfg:             cfg,
+		pool:            p,
+		st:              st,
+		checkins:        map[[2]string]*checkinFlight{},
+		lastAttemptHour: map[[2]string]string{},
+		quit:            make(chan struct{}),
 	}
 }
 
@@ -104,24 +104,23 @@ func containsHour(hours []int, h int) bool {
 	return false
 }
 
-// tickCheckins 按账号检查落盘的签到记录，每个账号独立重试（失败账号后台自动重试间隔 15 分钟，避免每分钟频刷；面板手动点击不受限）。
+// tickCheckins 按配置的签到时间窗口（如 9:00、21:00）每个窗口每账号仅执行一次，不做高频循环重试；面板手动点击不受限。
 func (s *Scheduler) tickCheckins() {
-	now := time.Now()
+	hourSlot := time.Now().Format("2006-01-02:15")
 	for _, a := range s.pool.Accounts() {
 		if a.Disabled || a.NeedsRelogin {
 			continue
 		}
-		if r, ok := s.st.TodayCheckin(a.Provider, a.UID); ok && (r.OK || r.Already) {
+		if r, ok := s.st.TodayCheckin(a.Provider, a.UID); ok && (r.OK || r.Already || r.Info) {
 			continue
 		}
 		key := [2]string{a.Provider, a.UID}
 		s.checkinMu.Lock()
-		prev := s.lastRetry[key]
-		if !prev.IsZero() && now.Sub(prev) < 15*time.Minute {
+		if s.lastAttemptHour[key] == hourSlot {
 			s.checkinMu.Unlock()
 			continue
 		}
-		s.lastRetry[key] = now
+		s.lastAttemptHour[key] = hourSlot
 		s.checkinMu.Unlock()
 		go s.CheckinAccount(a)
 	}

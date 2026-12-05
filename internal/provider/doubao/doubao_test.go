@@ -1606,8 +1606,8 @@ func TestCheckinChosenType3DailySigninCardAndQuotaRecords(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Checkin error: %v", err)
 		}
-		if res.OK || res.Info || !strings.Contains(res.Message, "重扫一次") {
-			t.Fatalf("expected OK=false upgrade guidance for legacy web session, got %+v", res)
+		if res.OK || res.Info || !strings.Contains(res.Message, "710010702") {
+			t.Fatalf("expected OK=false 710010702 guidance, got %+v", res)
 		}
 	})
 }
@@ -1748,5 +1748,196 @@ func TestClassifyStreamErrorCodes(t *testing.T) {
 	rateErr := classifyJSONErrorBody(`{"error_code":710022002,"error_msg":"rate limit"}`)
 	if rateErr == nil || rateErr.Kind != provider.ErrRate {
 		t.Fatalf("710022002 应归类为 ErrRate, got %+v", rateErr)
+	}
+}
+
+func TestStatefulMultiTurnConversationReusesSingleDoubaoConversationID(t *testing.T) {
+	var payloads []map[string]any
+	turnSeq := 0
+	failContinuedOnce := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completion" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		payloads = append(payloads, body)
+		turnSeq++
+
+		cm, _ := body["client_meta"].(map[string]any)
+		cid, _ := cm["conversation_id"].(string)
+
+		if failContinuedOnce && cid == "conv-zcode-1" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: STREAM_ERROR\ndata: {\"error_code\":710099999,\"error_msg\":\"conversation not found\"}\n\n")
+			return
+		}
+
+		outConv := cid
+		if outConv == "" {
+			if turnSeq == 1 {
+				outConv = "conv-zcode-1"
+			} else {
+				outConv = "conv-zcode-2"
+			}
+		}
+		secID := "sec-" + itoa(int64(turnSeq))
+		qIdx := int64(turnSeq*2 - 1)
+		botIdx := int64(turnSeq * 2)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":"+strconv.Quote(outConv)+",\"section_id\":"+strconv.Quote(secID)+",\"bot_message_index\":"+itoa(botIdx)+"},\"query_list\":[{\"question_id\":\"q1\",\"message_index\":"+itoa(qIdx)+"}]}\n\n")
+		_, _ = io.WriteString(w, "event: FULL_MSG_NOTIFY\ndata: {\"message\":{\"section_id\":"+strconv.Quote(secID)+",\"index_in_conv\":"+itoa(botIdx)+"}}\n\n")
+		switch turnSeq {
+		case 1:
+			_, _ = io.WriteString(w, "event: CHUNK_DELTA\ndata: {\"text\":\"<tool_call>{\\\"name\\\":\\\"Read\\\",\\\"arguments\\\":{\\\"path\\\":\\\"a.go\\\"}}</tool_call>\"}\n\n")
+		case 2:
+			_, _ = io.WriteString(w, "event: CHUNK_DELTA\ndata: {\"text\":\"已读取 a.go\"}\n\n")
+		default:
+			_, _ = io.WriteString(w, "event: CHUNK_DELTA\ndata: {\"text\":\"我是豆包工作助手\"}\n\n")
+		}
+		_, _ = io.WriteString(w, "event: SSE_REPLY_END\ndata: {\"end_type\":1,\"msg_finish_attr\":{\"brief\":\"\"}}\n\n")
+	}))
+	defer srv.Close()
+
+	p := New(50, 10)
+	p.apiOrigin = srv.URL
+	p.http = srv.Client()
+	p.streamHTTP = srv.Client()
+
+	acct := &model.Account{UID: "u-conv", WebCookie: "sessionid=s; s_v_web_id=fp"}
+	ctx := provider.WithSessionKey(context.Background(), "conv:zcode-window-1")
+
+	extractPrompt := func(pl map[string]any) string {
+		msgs, _ := pl["messages"].([]any)
+		m0, _ := msgs[0].(map[string]any)
+		cbs, _ := m0["content_block"].([]any)
+		b0, _ := cbs[0].(map[string]any)
+		ct, _ := b0["content"].(map[string]any)
+		tb, _ := ct["text_block"].(map[string]any)
+		s, _ := tb["text"].(string)
+		return s
+	}
+
+	// 第 1 轮：新建会话（conversation_id=""、need_create_conversation=true），注入 System 与 <tools>
+	req1 := `{
+		"model":"deepseek-v4.1-flash",
+		"stream":true,
+		"messages":[
+			{"role":"system","content":"You are ZCode."},
+			{"role":"user","content":"帮我读一下 a.go"}
+		],
+		"tools":[{"type":"function","function":{"name":"Read","description":"Read file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]
+	}`
+	r1, err := p.ChatStream(ctx, acct, "deepseek-v4.1-flash", []byte(req1))
+	if err != nil {
+		t.Fatalf("turn 1 err: %v", err)
+	}
+	_, _ = io.ReadAll(r1.Body)
+	r1.Body.Close()
+
+	cm1 := payloads[0]["client_meta"].(map[string]any)
+	opt1 := payloads[0]["option"].(map[string]any)
+	if cm1["conversation_id"] != "" || cm1["local_conversation_id"] == "" || opt1["need_create_conversation"] != true {
+		t.Fatalf("第 1 轮应新建会话: client_meta=%+v option=%+v", cm1, opt1)
+	}
+	if !strings.Contains(extractPrompt(payloads[0]), "<tools>") {
+		t.Fatalf("第 1 轮应注入 <tools> 定义")
+	}
+
+	// 第 2 轮（回传 tool_result）：必须复用同一个 conv-zcode-1，不新建会话、不重复发送 <tools> 与旧轮次
+	req2 := `{
+		"model":"deepseek-v4.1-flash",
+		"stream":true,
+		"messages":[
+			{"role":"system","content":"You are ZCode."},
+			{"role":"user","content":"帮我读一下 a.go"},
+			{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"Read","arguments":"{\"path\":\"a.go\"}"}}]},
+			{"role":"tool","tool_call_id":"call_1","name":"Read","content":"package main"}
+		],
+		"tools":[{"type":"function","function":{"name":"Read","description":"Read file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]
+	}`
+	r2, err := p.ChatStream(ctx, acct, "deepseek-v4.1-flash", []byte(req2))
+	if err != nil {
+		t.Fatalf("turn 2 err: %v", err)
+	}
+	_, _ = io.ReadAll(r2.Body)
+	r2.Body.Close()
+
+	cm2 := payloads[1]["client_meta"].(map[string]any)
+	opt2 := payloads[1]["option"].(map[string]any)
+	if cm2["conversation_id"] != "conv-zcode-1" || cm2["local_conversation_id"] != "" || cm2["last_section_id"] != "sec-1" || cm2["last_message_index"] != float64(2) {
+		t.Fatalf("第 2 轮应复用 conv-zcode-1 并携带 section/index: %+v", cm2)
+	}
+	if opt2["need_create_conversation"] != false || opt2["conversation_init_ext"] != nil || opt2["conversation_mode"] != nil {
+		t.Fatalf("第 2 轮续接不应携带新建会话字段: %+v", opt2)
+	}
+	p2Text := extractPrompt(payloads[1])
+	if strings.Contains(p2Text, "<tools>") || strings.Contains(p2Text, "帮我读一下 a.go") || !strings.Contains(p2Text, "package main") {
+		t.Fatalf("第 2 轮应仅发送增量 tool_result 而非全量历史: %q", p2Text)
+	}
+
+	// 第 3 轮（普通多轮追问「你是谁」）：继续复用同一个 conv-zcode-1，且仅发送纯增量文本「你是谁」
+	req3 := `{
+		"model":"deepseek-v4.1-flash",
+		"stream":false,
+		"messages":[
+			{"role":"system","content":"You are ZCode."},
+			{"role":"user","content":"帮我读一下 a.go"},
+			{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"Read","arguments":"{\"path\":\"a.go\"}"}}]},
+			{"role":"tool","tool_call_id":"call_1","name":"Read","content":"package main"},
+			{"role":"assistant","content":"已读取 a.go"},
+			{"role":"user","content":"你是谁"}
+		],
+		"tools":[{"type":"function","function":{"name":"Read","description":"Read file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]
+	}`
+	r3, err := p.ChatStream(ctx, acct, "deepseek-v4.1-flash", []byte(req3))
+	if err != nil {
+		t.Fatalf("turn 3 err: %v", err)
+	}
+	_, _ = io.ReadAll(r3.Body)
+	r3.Body.Close()
+
+	cm3 := payloads[2]["client_meta"].(map[string]any)
+	if cm3["conversation_id"] != "conv-zcode-1" || cm3["last_section_id"] != "sec-2" || cm3["last_message_index"] != float64(4) {
+		t.Fatalf("第 3 轮应继续复用 conv-zcode-1: %+v", cm3)
+	}
+	if got3 := extractPrompt(payloads[2]); got3 != "你是谁" {
+		t.Fatalf("第 3 轮普通追问应只发原文 \"你是谁\", 实际 %q", got3)
+	}
+
+	// 第 4 轮：模拟用户在豆包侧边栏删除了 conv-zcode-1，续接报错后应自动回退新建会话并补全完整上下文
+	failContinuedOnce = true
+	req4 := `{
+		"model":"deepseek-v4.1-flash",
+		"stream":false,
+		"messages":[
+			{"role":"system","content":"You are ZCode."},
+			{"role":"user","content":"帮我读一下 a.go"},
+			{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"Read","arguments":"{\"path\":\"a.go\"}"}}]},
+			{"role":"tool","tool_call_id":"call_1","name":"Read","content":"package main"},
+			{"role":"assistant","content":"已读取 a.go"},
+			{"role":"user","content":"你是谁"},
+			{"role":"assistant","content":"我是豆包工作助手"},
+			{"role":"user","content":"总结一下刚才读取的文件"}
+		],
+		"tools":[{"type":"function","function":{"name":"Read","description":"Read file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]
+	}`
+	r4, err := p.ChatStream(ctx, acct, "deepseek-v4.1-flash", []byte(req4))
+	if err != nil {
+		t.Fatalf("turn 4 fallback err: %v", err)
+	}
+	_, _ = io.ReadAll(r4.Body)
+	r4.Body.Close()
+	if len(payloads) != 5 {
+		t.Fatalf("第 4 轮应包含 1 次续接探测 + 1 次新建兜底共 5 次请求，实际 %d", len(payloads))
+	}
+	cmFallback := payloads[4]["client_meta"].(map[string]any)
+	if cmFallback["conversation_id"] != "" || !strings.Contains(extractPrompt(payloads[4]), "package main") {
+		t.Fatalf("回退新建会话应携带完整历史上下文: %+v", cmFallback)
 	}
 }

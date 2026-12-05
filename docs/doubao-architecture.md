@@ -28,10 +28,8 @@
 2. **零打扰后台启动**：采用 `--no-startup-window --window-position=-32000,-32000 --no-proxy-server` 配合 Windows `SysProcAttr{HideWindow: true}` 启动——既完整运行 `ChromeBrowserMainParts` 加载 `bdticket.dll` 与 `liblark`，又保证桌面**零窗口、零模拟器、零任务栏图标闪烁**。
 3. **配置完全隔离**：每个纳管账号使用独立配置目录 `data/doubao_profiles/<uid>`（绝对路径），与用户前台正在运行的豆包 / 豆包工作客户端完全隔离、互不抢锁。
 4. **内嵌二维码渲染**：等待 `bdticket\BDTicketData` 就绪后唤起原生登录视图，通过 CDP `Page.captureScreenshot`（`captureBeyondViewport: true`）裁切高清二维码直接内嵌到 ChinaCPA 面板展示。
-5. **全自动签到与定时自愈**：
-   - 登录确认瞬间及每日定时巡检时，先检查激励流水 `/alice/ug/campaign/quota/records/` 与活动详情 `/alice/ug/campaign/v3/detail/`（若当日已在客户端签过则直接识别为 `今天已签到 (+200 额度)`）；
-   - 未签时静默拉起隔离配置目录，遍历 `doubao-launcher` 与 `doubao-chat` 视图触发签到并通过内建 webpack `rT.tp`（携带真实 `a_bogus`）兜底提交；
-   - 若遇豆包官方签到服务临时异常（如上游微服务返回 `710010702 系统错误`），`scheduler` 每 15 分钟自动静默重试，上游恢复后自动入账并刷新面板配额。
+5. **定时签到与流水同步（与其他渠道统一窗口、零后台子进程开销）**：
+   - 登录确认瞬间及每日定时巡检窗口（默认 `9:00`、`21:00`）时，纯 HTTP 轻量检查激励流水 `/alice/ug/campaign/quota/records/`、活动详情 `/alice/ug/campaign/v3/detail/` 并提交签到，每个时间窗口仅执行一次，不在后台拉起浏览器子进程或做 15 分钟高频重试。
 
 ---
 
@@ -48,6 +46,10 @@
 ## 4. 全系模型目录、超多 MCP 工具压缩与多轮对话桥接
 
 - **动态目录同步**（`catalog.go`）：自动拉取 `POST /alice/slot/action_bar_v3/brief_list` 合并内置目录，支持豆包工作台全系模型（`doubao-auto`、`doubao-2.1-pro`、`doubao-2.1-lite`、`deepseek-v4.1-flash`、`glm-5.4`、`glm-5.3`、`glm-5.3-flash`、`qwen-4-max`、`kimi-k3.1-pro`、`kimi-k3.1-pro-highspeed`、`kimi-k3`、`minimax-m4` 等）及实时积分消耗倍率展示，并支持 OpenAI `reasoning_effort`（`low` / `medium` / `high` / `xhigh` / `max`）与 Anthropic `thinking` / `output_config.effort` 自动映射。
+- **同会话多轮增量续接（1 个客户端会话 = 1 个豆包会话）**（`doubao.go` & `protocol.go` & `tools.go`）：
+  - 完整对齐豆包工作客户端 `uplink.ts`（`biz.pak rid=2712`）：首轮新建会话（`local_conversation_id="local_..."`、`conversation_id=""`、`need_create_conversation=true`）并注入一次 `System` 与 `<tools>` 定义；
+  - 从第 2 轮起自动命中同对话 `sessionKey -> conversation_id` 映射，以 `local_conversation_id=""`、`conversation_id=<上游会话ID>`、`need_create_conversation=false`、`last_section_id`、`last_message_index` 在**同一个豆包会话内**仅追加本轮新增提问或 `tool_result`（不再每轮在侧边栏新建独立会话，大幅降低单轮负载并避免触发 `710022004` 高频新建会话风控）；
+  - 当历史被客户端回退重写或原会话在侧边栏被删除时，自动无感回退新建会话并补全上下文。
 - **单次提交字符上限与超多 MCP 工具分层压缩**（`tools.go`）：
   - 豆包 `POST /chat/completion` 对单次提交总字符数有硬上限 **`262,144` Unicode 字符（`256 KiB` runes）**，超出将立即返回 `STREAM_ERROR: {"error_code":710020202,"error_msg":"common invalid param"}`。
   - 当 ZCode / Claude Code 等客户端同时挂载多个 MCP 服务（如 300+ 工具、原始 JSON Schema 超 400KB）时，`renderToolInstructionForMessages` 自动启用分层压缩：对活跃工具、内置编码工具与用户提问命中的工具保留核心描述与字段说明，对长尾 MCP 目录工具精简为「完整工具名 + 首句摘要 + 参数名/类型/必填契约」，将 400KB+ Schema 收敛至 ~40K 字符内，保证 100% 工具可发现、可调用。

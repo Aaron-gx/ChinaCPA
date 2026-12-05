@@ -287,28 +287,58 @@ func buildImageAbility(model, ratio, prompt string) map[string]any {
 	return map[string]any{"ability_type": abilityTypeImage, "ability_param": string(param)}
 }
 
+// convContinueMeta 多轮对话续接上下文（对齐豆包工作客户端 uplink.ts rid=2712）：
+// ConversationID 为空表示新建会话（local_conversation_id 非空、need_create_conversation=true）；
+// ConversationID 非空表示在同一会话内追加后续轮次（local_conversation_id=""、need_create_conversation=false），
+// 避免每轮对话都在侧边栏新建独立会话并触发高频建会话风控（710022004）。
+type convContinueMeta struct {
+	ConversationID   string
+	SectionID        string
+	LastMessageIndex *int64
+}
+
 // submitPayload 顶层 payload。conversationID 为空 = 新会话（need_create_conversation）。
 func submitPayload(conversationID, prompt string, ability map[string]any, deepThink bool) map[string]any {
+	return submitPayloadWithMeta(convContinueMeta{ConversationID: conversationID}, prompt, ability, deepThink)
+}
+
+func submitPayloadWithMeta(meta convContinueMeta, prompt string, ability map[string]any, deepThink bool) map[string]any {
 	nowMs := timeNowMs()
+	isNew := meta.ConversationID == ""
+	localConvID := ""
+	if isNew {
+		localConvID = "local_" + randomLocalId()
+	}
+	var lastMsgIdx any
+	if !isNew && meta.LastMessageIndex != nil {
+		lastMsgIdx = *meta.LastMessageIndex
+	}
+	opt := buildBaseOption(nowMs, newUUID(), isNew, deepThink)
+	if !isNew {
+		delete(opt, "conversation_init_option")
+	}
+	ext := map[string]any{
+		"answer_with_suggest":           "0",
+		"fp":                            "", // 由 provider 层注入（s_v_web_id）
+		"sub_conv_firstmet_type":        "1",
+		"collection_id":                 "",
+		"commerce_credit_config_enable": "1",
+	}
+	if isNew {
+		ext["conversation_init_option"] = `{"need_ack_conversation":true}`
+	}
 	payload := map[string]any{
 		"client_meta": map[string]any{
-			"local_conversation_id": "local_" + randomLocalId(),
-			"conversation_id":       conversationID,
+			"local_conversation_id": localConvID,
+			"conversation_id":       meta.ConversationID,
 			"bot_id":                dbBotID,
-			"last_section_id":       "",
-			"last_message_index":    nil,
+			"last_section_id":       meta.SectionID,
+			"last_message_index":    lastMsgIdx,
 		},
 		"messages":     []any{buildPlainTextMessage(prompt)},
-		"option":       buildBaseOption(nowMs, newUUID(), conversationID == "", deepThink),
+		"option":       opt,
 		"user_context": []any{},
-		"ext": map[string]any{
-			"answer_with_suggest":           "0",
-			"fp":                            "", // 由 provider 层注入（s_v_web_id）
-			"sub_conv_firstmet_type":        "1",
-			"collection_id":                 "",
-			"conversation_init_option":      `{"need_ack_conversation":true}`,
-			"commerce_credit_config_enable": "1",
-		},
+		"ext":          ext,
 	}
 	if ability != nil {
 		payload["chat_ability"] = ability
@@ -316,12 +346,19 @@ func submitPayload(conversationID, prompt string, ability map[string]any, deepTh
 	return payload
 }
 
-// textSubmitPayload 文本与工作任务顶层 payload：完整对齐豆包 / 豆包工作客户端 uplink.ts（biz.pak rid=2712），
-// 同步写入 ext.{model_item_key, agent_mode, use_deep_think, commerce_credit_config_enable} 与
-// option.{conversation_mode, agent_mode, need_deep_think, model_config, aggregate_params, conversation_init_ext}，
-// 原生支持全部 person-* 第三方模型（item_id=10001）、推理强度（reasoning_effort）与签到 200 额度抵扣。
+// textSubmitPayload 文本与工作任务顶层 payload（兼容旧签名）。
 func textSubmitPayload(conversationID, prompt string, rm resolvedModel) map[string]any {
-	p := submitPayload(conversationID, prompt, nil, rm.DeepThink != 0)
+	return textSubmitPayloadWithMeta(convContinueMeta{ConversationID: conversationID}, prompt, rm)
+}
+
+// textSubmitPayloadWithMeta 完整对齐豆包 / 豆包工作客户端 uplink.ts（biz.pak rid=2712）：
+//   - 首轮新建会话（meta.ConversationID==""）：写入 local_conversation_id、need_create_conversation=true、
+//     option.conversation_mode、option.conversation_init_option 与 option.conversation_init_ext；
+//   - 多轮同会话续接（meta.ConversationID!=""）：local_conversation_id=""、need_create_conversation=false，
+//     携带 conversation_id / last_section_id / last_message_index 在同一豆包会话内追加问答。
+func textSubmitPayloadWithMeta(meta convContinueMeta, prompt string, rm resolvedModel) map[string]any {
+	isNew := meta.ConversationID == ""
+	p := submitPayloadWithMeta(meta, prompt, nil, rm.DeepThink != 0)
 	effort := rm.effectiveEffort()
 	effortStr := ""
 	if effort > 0 {
@@ -330,7 +367,7 @@ func textSubmitPayload(conversationID, prompt string, rm resolvedModel) map[stri
 	if opt, ok := p["option"].(map[string]any); ok {
 		opt["need_deep_think"] = rm.DeepThink
 		opt["support_lazy_fetch_stream"] = true
-		if rm.ConvMode > 0 {
+		if isNew && rm.ConvMode > 0 {
 			opt["conversation_mode"] = rm.ConvMode
 		}
 		if rm.AgentMode != 0 {
@@ -361,7 +398,7 @@ func textSubmitPayload(conversationID, prompt string, rm resolvedModel) map[stri
 				"reasoning_effort":  effortStr,
 				"provider_id":       "",
 			}
-			if conversationID == "" {
+			if isNew {
 				initExt := map[string]any{
 					"model_item_key": rm.ModelItemKey,
 				}
@@ -455,6 +492,7 @@ type sseAck struct {
 	ConversationID string
 	SectionID      string
 	QuestionID     string
+	MessageIndex   *int64
 }
 
 // dbAuthErrorCodes 上游"HTTP 200 + JSON 错误体"形态的登录失效码。
@@ -497,7 +535,7 @@ func classifyJSONErrorBody(text string) *provider.Error {
 	if dbRiskErrorCodes[code] {
 		if code == 710022004 || strings.Contains(t, `"verify"`) {
 			return &provider.Error{Kind: provider.ErrRate, Status: 429, Code: fmt.Sprint(code),
-				Msg: "豆包触发高频人机验证（" + fmt.Sprint(code) + "）：请在 www.doubao.com 网页端或豆包桌面客户端任意发一条消息完成一次验证即可恢复"}
+				Msg: "豆包网页接口触发滑块人机验证（710022004）：请在 Chrome/Edge 浏览器（非桌面客户端）打开 https://www.doubao.com/chat/ 发一条消息完成网页滑块验证，再复制浏览器 Cookie 到面板「导入凭据」即可恢复（同时建议在代理软件将 doubao.com 设为 DIRECT 直连）"}
 		}
 		return &provider.Error{Kind: provider.ErrRate, Status: 429, Code: fmt.Sprint(code),
 			Msg: "豆包请求频率过快（" + msg + "）：请稍候片刻再试"}
@@ -545,11 +583,13 @@ func parseSseAck(text string) (*sseAck, error) {
 		if event == "SSE_ACK" {
 			var payload struct {
 				AckClientMeta struct {
-					ConversationID string `json:"conversation_id"`
-					SectionID      string `json:"section_id"`
+					ConversationID  string `json:"conversation_id"`
+					SectionID       string `json:"section_id"`
+					BotMessageIndex *int64 `json:"bot_message_index"`
 				} `json:"ack_client_meta"`
 				QueryList []struct {
-					QuestionID string `json:"question_id"`
+					QuestionID   string `json:"question_id"`
+					MessageIndex *int64 `json:"message_index"`
 				} `json:"query_list"`
 			}
 			if err := json.Unmarshal([]byte(data), &payload); err != nil {
@@ -564,6 +604,13 @@ func parseSseAck(text string) (*sseAck, error) {
 			}
 			if ack.ConversationID == "" {
 				return nil, &provider.Error{Kind: provider.ErrUpstream, Msg: "豆包 SSE_ACK 缺少会话 ID"}
+			}
+			if payload.AckClientMeta.BotMessageIndex != nil && *payload.AckClientMeta.BotMessageIndex > 0 {
+				v := *payload.AckClientMeta.BotMessageIndex
+				ack.MessageIndex = &v
+			} else if len(payload.QueryList) > 0 && payload.QueryList[0].MessageIndex != nil {
+				v := *payload.QueryList[0].MessageIndex + 1
+				ack.MessageIndex = &v
 			}
 			if len(payload.QueryList) > 0 {
 				ack.QuestionID = payload.QueryList[0].QuestionID

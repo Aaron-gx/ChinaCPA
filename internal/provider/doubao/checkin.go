@@ -7,8 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -230,7 +228,8 @@ func (p *Provider) Checkin(ctx context.Context, a *model.Account) (*model.Checki
 			if reward <= 0 {
 				reward = 200
 			}
-			if p.origin() == dbOrigin || p.cdpTestPort > 0 {
+			// 生产环境与其他渠道保持一致，仅走轻量 HTTP 巡检与流水同步，不在后台拉起浏览器/桌面客户端子进程占用资源
+			if p.cdpTestPort > 0 {
 				claimed, earned, cerr := p.claimCheckinViaCDP(ctx, a, usedQ, firstNonEmptyStr(scene, doubaoDefaultCheckinScene), reward)
 				if claimed {
 					if earned <= 0 {
@@ -242,33 +241,14 @@ func (p *Provider) Checkin(ctx context.Context, a *model.Account) (*model.Checki
 						CreditsEarned: earned,
 					}, nil
 				}
-				if cerr != nil && strings.Contains(cerr.Error(), "710010702") {
-					idsNow := p.seedOf(a)
-					hasBDTicket := false
-					if strings.TrimSpace(idsNow.ProfileDir) != "" {
-						if _, stErr := os.Stat(filepath.Join(idsNow.ProfileDir, "bdticket", "BDTicketData")); stErr == nil {
-							hasBDTicket = true
-						}
-					}
-					if hasBDTicket {
-						return &model.CheckinResult{
-							OK:      false,
-							Message: fmt.Sprintf("豆包官方签到服务异常(710010702 系统错误)，后台每 15 分钟自动重试领 +%d 额度", reward),
-						}, nil
-					}
-					return &model.CheckinResult{
-						OK:      false,
-						Message: fmt.Sprintf("待领 +%d 额度：当前会话缺少客户端安全票据，请点上方「豆包 Doubao」扫码重登一次完成绑定，绑定后每日全自动签到", reward),
-					}, nil
-				}
 				return &model.CheckinResult{
 					OK:      false,
-					Message: fmt.Sprintf("豆包自动签到未完成（%v），稍后将自动重试", cerr),
+					Message: fmt.Sprintf("豆包自动签到未完成（%v）", cerr),
 				}, nil
 			}
 			return &model.CheckinResult{
 				OK:      false,
-				Message: fmt.Sprintf("待领 +%d 额度：请点上方「豆包 Doubao」重扫一次升级桌面安全票据", reward),
+				Message: fmt.Sprintf("待领 +%d 额度：豆包签到需原生客户端签名(710010702)，在豆包/豆包工作客户端顺手点一次签到即可（定时巡检自动同步流水）", reward),
 			}, nil
 		}
 		return nil, claimErr

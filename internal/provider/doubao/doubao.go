@@ -73,6 +73,26 @@ type Provider struct {
 	catalogModels []resolvedModel
 	catalogAt     time.Time
 	anonTTWID     string
+
+	// convMu 多轮对话同会话映射缓存：同一对话跨多轮复用同一个豆包 conversation_id 追加消息，
+	// 避免每轮对话都在侧边栏新建独立会话、重复上传全量上下文及触发高频新建会话风控。
+	convMu       sync.Mutex
+	convSessions map[string]*doubaoConvState
+}
+
+const (
+	convSessionTTL = 6 * time.Hour
+	convSessionMax = 512
+)
+
+type doubaoConvState struct {
+	ConversationID   string
+	SectionID        string
+	LastMessageIndex *int64
+	SyncedTurnCount  int    // 已同步到该豆包会话的非前导消息数（含上一轮生成的 assistant 回复）
+	FirstUserAnchor  string // 首轮用户提问锚点（校验历史未被重写或清空）
+	ToolsInjected    bool   // 该豆包会话内是否已注入过 <tools> 协议说明
+	UpdatedAt        time.Time
 }
 
 // New 构造；imageLimit/videoLimit 为每日生成上限（<=0 用默认 50/10）。
@@ -85,7 +105,8 @@ func New(imageLimit, videoLimit int64) *Provider {
 	}
 	baseTransport := func() *http.Transport {
 		return &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
+			// 豆包为国内服务，显式禁用从环境变量读取海外系统代理（如 127.0.0.1:7897），避免出口 IP 漂移触发风控
+			Proxy: nil,
 			DialContext: (&net.Dialer{
 				Timeout:   10 * time.Second,
 				KeepAlive: 15 * time.Second,
@@ -117,7 +138,78 @@ func New(imageLimit, videoLimit int64) *Provider {
 		ImageDailyLimit: imageLimit,
 		VideoDailyLimit: videoLimit,
 		qrSessions:      map[string]*qrSession{},
+		convSessions:    map[string]*doubaoConvState{},
 	}
+}
+
+func (p *Provider) getConvState(key string) *doubaoConvState {
+	if key == "" {
+		return nil
+	}
+	p.convMu.Lock()
+	defer p.convMu.Unlock()
+	if p.convSessions == nil {
+		return nil
+	}
+	st, ok := p.convSessions[key]
+	if !ok || st == nil {
+		return nil
+	}
+	if time.Since(st.UpdatedAt) > convSessionTTL {
+		delete(p.convSessions, key)
+		return nil
+	}
+	cp := *st
+	if st.LastMessageIndex != nil {
+		v := *st.LastMessageIndex
+		cp.LastMessageIndex = &v
+	}
+	return &cp
+}
+
+func (p *Provider) putConvState(key string, st *doubaoConvState) {
+	if key == "" || st == nil || st.ConversationID == "" {
+		return
+	}
+	st.UpdatedAt = time.Now()
+	p.convMu.Lock()
+	defer p.convMu.Unlock()
+	if p.convSessions == nil {
+		p.convSessions = map[string]*doubaoConvState{}
+	}
+	if len(p.convSessions) >= convSessionMax {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, v := range p.convSessions {
+			if time.Since(v.UpdatedAt) > convSessionTTL {
+				delete(p.convSessions, k)
+				continue
+			}
+			if oldestKey == "" || v.UpdatedAt.Before(oldestAt) {
+				oldestKey, oldestAt = k, v.UpdatedAt
+			}
+		}
+		if len(p.convSessions) >= convSessionMax && oldestKey != "" {
+			delete(p.convSessions, oldestKey)
+		}
+	}
+	cp := *st
+	if st.LastMessageIndex != nil {
+		v := *st.LastMessageIndex
+		cp.LastMessageIndex = &v
+	}
+	p.convSessions[key] = &cp
+}
+
+func (p *Provider) deleteConvState(key string) {
+	if key == "" {
+		return
+	}
+	p.convMu.Lock()
+	if p.convSessions != nil {
+		delete(p.convSessions, key)
+	}
+	p.convMu.Unlock()
 }
 
 func (p *Provider) origin() string {
@@ -1301,8 +1393,20 @@ func (p *Provider) ChatStream(ctx context.Context, a *model.Account, modelName s
 	}
 	useTools := toolsEnabled(req.Tools, req.ToolChoice)
 	multiTurn := isMultiTurnMessages(req.Messages)
-	prompt := buildPrompt(req.Messages, req.Tools, req.ToolChoice)
-	promptTokens := estimateTokens(prompt)
+	fullPrompt := buildPrompt(req.Messages, req.Tools, req.ToolChoice)
+	promptTokens := estimateTokens(fullPrompt)
+
+	// 会话级多轮续接键：优先取网关对话级 sessionKey，缺失时按前导 system + 首轮 user 推导
+	skey := provider.SessionKeyFromContext(ctx)
+	if skey == "" {
+		skey = deriveLocalSessionKey(req.Messages)
+	}
+	_, convTurns := splitLeadingSystemMessages(req.Messages)
+	anchor := firstUserAnchor(convTurns)
+	convKey := ""
+	if skey != "" && a != nil {
+		convKey = skey + "\x00" + a.UID + "\x00" + pick(rm.ModelItemKey, rm.Public)
+	}
 
 	// 推理强度（reasoning_effort）与思考开关映射：
 	// 1. 显式传 OpenAI reasoning_effort（low/medium/high/xhigh/max/auto 或中文）：自动按模型支持集合收敛；
@@ -1358,42 +1462,106 @@ func (p *Provider) ChatStream(ctx context.Context, a *model.Account, modelName s
 
 	stream := req.Stream != nil && *req.Stream
 
-	// 所有文本/工作任务模型统一先走 submitKeepWithMode（保持 SSE 长连接）：
-	// - 日常对话模式（fast / expert）及简单任务直接从内联 SSE 实时吐出正文与思考链；
-	// - 工作任务全系模型（doubao-2.1-* / deepseek-* / glm-* / qwen-* / kimi-* 等）使用桌面端协议提交，
-	//   下发 FETCH_STREAM 时无缝续接 /chat/async/chunk_stream，仍为空时自动回退 /im/chain/single 会话链轮询。
-	var live *liveAck
-	var err error
-	for attempt := 0; attempt < 2; attempt++ {
-		if !p.paceAccountSubmit(ctx, a.UID) {
-			return nil, ctx.Err()
+	// 判断是否可在已有豆包 conversation_id 内增量续接多轮消息（1 个客户端会话 = 1 个豆包会话）
+	submitMeta := convContinueMeta{}
+	submitPrompt := fullPrompt
+	toolsInjectedAfterTurn := useTools
+	usedContinuation := false
+	if prev := p.getConvState(convKey); prev != nil &&
+		prev.SyncedTurnCount >= 2 &&
+		len(convTurns) > prev.SyncedTurnCount &&
+		convTurns[prev.SyncedTurnCount-1].Role == "assistant" &&
+		prev.FirstUserAnchor == anchor {
+		deltaPrompt, inj := buildDeltaPrompt(convTurns[prev.SyncedTurnCount:], req.Tools, req.ToolChoice, prev.ToolsInjected, req.Messages)
+		submitMeta = convContinueMeta{
+			ConversationID:   prev.ConversationID,
+			SectionID:        prev.SectionID,
+			LastMessageIndex: prev.LastMessageIndex,
 		}
-		live, err = p.submitKeepWithMode(ctx, a, textSubmitPayload("", prompt, rm), rm.AgentMode == 1)
-		if err == nil {
-			break
-		}
-		var pe *provider.Error
-		// 仅对纯瞬时频率限制 710022002 退避重试 1 次；710022004（需人工滑块验证）立即返回避免加重风控
-		if p.origin() == dbOrigin && attempt == 0 && errors.As(err, &pe) && pe.Kind == provider.ErrRate && pe.Code == "710022002" {
-			if !waitPoll(ctx, 3500*time.Millisecond) {
+		submitPrompt = deltaPrompt
+		toolsInjectedAfterTurn = inj
+		usedContinuation = true
+	}
+
+	submitOnce := func(meta convContinueMeta, prm string) (*liveAck, error) {
+		var lv *liveAck
+		var sErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			if !p.paceAccountSubmit(ctx, a.UID) {
 				return nil, ctx.Err()
 			}
-			continue
+			lv, sErr = p.submitKeepWithMode(ctx, a, textSubmitPayloadWithMeta(meta, prm, rm), rm.AgentMode == 1)
+			if sErr == nil {
+				return lv, nil
+			}
+			var pe *provider.Error
+			// 仅对纯瞬时频率限制 710022002 退避重试 1 次；710022004（需人机验证）立即返回避免加重风控
+			if p.origin() == dbOrigin && attempt == 0 && errors.As(sErr, &pe) && pe.Kind == provider.ErrRate && pe.Code == "710022002" {
+				if !waitPoll(ctx, 3500*time.Millisecond) {
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			return nil, sErr
 		}
+		return lv, sErr
+	}
+
+	live, err := submitOnce(submitMeta, submitPrompt)
+	if err != nil && usedContinuation {
+		// 若原豆包会话已在客户端被删除或失效（非鉴权/风控错误），清理缓存并自动回退新建会话兜底
+		p.deleteConvState(convKey)
+		var pe *provider.Error
+		if !errors.As(err, &pe) || (pe.Kind != provider.ErrAuth && pe.Kind != provider.ErrRate) {
+			usedContinuation = false
+			toolsInjectedAfterTurn = useTools
+			live, err = submitOnce(convContinueMeta{}, fullPrompt)
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	countChat(a.UID)
+
+	recordConvSuccess := func(secID string, lastIdx *int64) {
+		if convKey == "" || live == nil || live.ack == nil || live.ack.ConversationID == "" {
+			return
+		}
+		finalSec := pick(secID, live.ack.SectionID, submitMeta.SectionID)
+		finalIdx := lastIdx
+		if finalIdx == nil {
+			finalIdx = live.ack.MessageIndex
+		}
+		if finalIdx == nil {
+			finalIdx = submitMeta.LastMessageIndex
+		}
+		p.putConvState(convKey, &doubaoConvState{
+			ConversationID:   live.ack.ConversationID,
+			SectionID:        finalSec,
+			LastMessageIndex: finalIdx,
+			SyncedTurnCount:  len(convTurns) + 1,
+			FirstUserAnchor:  anchor,
+			ToolsInjected:    toolsInjectedAfterTurn,
+		})
+	}
+
 	if !stream {
 		defer live.body.Close()
-		text, reasoning, fetchID, fetchScene, ierr := p.inlineAwaitFull(ctx, live.read, 240*time.Second)
+		text, reasoning, fetchID, fetchScene, secID, msgIdx, ierr := p.inlineAwaitFullMeta(ctx, live.read, 240*time.Second)
 		if (ierr != nil || strings.TrimSpace(text) == "") && fetchID != "" {
 			if abody, ard, aerr := p.openAsyncChunkStream(ctx, a, fetchID, fetchScene); aerr == nil {
-				t2, r2, _, _, err2 := p.inlineAwaitFull(ctx, ard, 240*time.Second)
+				t2, r2, _, _, sec2, idx2, err2 := p.inlineAwaitFullMeta(ctx, ard, 240*time.Second)
 				abody.Close()
 				if err2 == nil && strings.TrimSpace(t2) != "" {
 					text = t2
 					if reasoning == "" {
 						reasoning = r2
+					}
+					if sec2 != "" {
+						secID = sec2
+					}
+					if idx2 != nil {
+						msgIdx = idx2
 					}
 					ierr = nil
 				}
@@ -1411,9 +1579,11 @@ func (p *Provider) ChatStream(ctx context.Context, a *model.Account, modelName s
 			}
 		}
 		if ierr != nil {
+			p.deleteConvState(convKey)
 			return nil, ierr
 		}
-		if multiTurn {
+		recordConvSuccess(secID, msgIdx)
+		if multiTurn && !usedContinuation {
 			trimmed := strings.TrimLeft(text, " \t\r")
 			if strings.HasPrefix(trimmed, "Assistant:\n") {
 				text = trimmed[len("Assistant:\n"):]
@@ -1427,7 +1597,9 @@ func (p *Provider) ChatStream(ctx context.Context, a *model.Account, modelName s
 	}
 	pr, pw := io.Pipe()
 	go func() {
-		p.streamChatWithOpts(ctx, a, live, rm, useTools, multiTurn, promptTokens, pw)
+		p.streamChatWithCallbacks(ctx, a, live, rm, useTools, multiTurn && !usedContinuation, promptTokens, pw, recordConvSuccess, func() {
+			p.deleteConvState(convKey)
+		})
 	}()
 	return &provider.ChatResult{Body: pr, ContentType: "text/event-stream"}, nil
 }
@@ -1442,6 +1614,8 @@ type inlineTextAcc struct {
 	activeThinking bool
 	fetchTaskID    string
 	fetchScene     int
+	sectionID      string
+	lastMsgIndex   *int64
 }
 
 func (t *inlineTextAcc) text() string      { return t.sb.String() }
@@ -1471,8 +1645,38 @@ func (t *inlineTextAcc) feedPacketFull(event, data string) (addText, addReason s
 			t.fetchScene = j.AppendScene
 		}
 		return "", "", false, ""
+	case "FULL_MSG_NOTIFY":
+		var fm struct {
+			SectionID   string `json:"section_id"`
+			IndexInConv *int64 `json:"index_in_conv"`
+			Message     struct {
+				SectionID   string `json:"section_id"`
+				IndexInConv *int64 `json:"index_in_conv"`
+			} `json:"message"`
+		}
+		if json.Unmarshal([]byte(data), &fm) == nil {
+			if fm.Message.SectionID != "" {
+				t.sectionID = fm.Message.SectionID
+			} else if fm.SectionID != "" {
+				t.sectionID = fm.SectionID
+			}
+			if fm.Message.IndexInConv != nil {
+				v := *fm.Message.IndexInConv
+				t.lastMsgIndex = &v
+			} else if fm.IndexInConv != nil {
+				v := *fm.IndexInConv
+				t.lastMsgIndex = &v
+			}
+		}
+		return "", "", false, ""
 	case "STREAM_MSG_NOTIFY":
 		var j struct {
+			SectionID   string `json:"section_id"`
+			IndexInConv *int64 `json:"index_in_conv"`
+			Message     struct {
+				SectionID   string `json:"section_id"`
+				IndexInConv *int64 `json:"index_in_conv"`
+			} `json:"message"`
 			Content struct {
 				ContentBlock []struct {
 					BlockID   string `json:"block_id"`
@@ -1494,6 +1698,18 @@ func (t *inlineTextAcc) feedPacketFull(event, data string) (addText, addReason s
 		}
 		if json.Unmarshal([]byte(data), &j) != nil {
 			return "", "", false, ""
+		}
+		if j.Message.SectionID != "" {
+			t.sectionID = j.Message.SectionID
+		} else if j.SectionID != "" {
+			t.sectionID = j.SectionID
+		}
+		if j.Message.IndexInConv != nil {
+			v := *j.Message.IndexInConv
+			t.lastMsgIndex = &v
+		} else if j.IndexInConv != nil {
+			v := *j.IndexInConv
+			t.lastMsgIndex = &v
 		}
 		for _, b := range j.Content.ContentBlock {
 			switch b.BlockType {
@@ -1633,6 +1849,11 @@ func (p *Provider) inlineAwait(ctx context.Context, rd *bufio.Reader, timeout ti
 }
 
 func (p *Provider) inlineAwaitFull(ctx context.Context, rd *bufio.Reader, timeout time.Duration) (text, reasoning, fetchID string, fetchScene int, err error) {
+	text, reasoning, fetchID, fetchScene, _, _, err = p.inlineAwaitFullMeta(ctx, rd, timeout)
+	return
+}
+
+func (p *Provider) inlineAwaitFullMeta(ctx context.Context, rd *bufio.Reader, timeout time.Duration) (text, reasoning, fetchID string, fetchScene int, secID string, msgIdx *int64, err error) {
 	deadline := time.Now().Add(timeout)
 	t := &inlineTextAcc{}
 	for {
@@ -1640,10 +1861,10 @@ func (p *Provider) inlineAwaitFull(ctx context.Context, rd *bufio.Reader, timeou
 			if t.text() != "" || t.brief != "" {
 				break
 			}
-			return "", t.reasoning(), t.fetchTaskID, t.fetchScene, &provider.Error{Kind: provider.ErrUpstream, Msg: "豆包回复超时"}
+			return "", t.reasoning(), t.fetchTaskID, t.fetchScene, t.sectionID, t.lastMsgIndex, &provider.Error{Kind: provider.ErrUpstream, Msg: "豆包回复超时"}
 		}
 		if ctx.Err() != nil {
-			return "", t.reasoning(), t.fetchTaskID, t.fetchScene, ctx.Err()
+			return "", t.reasoning(), t.fetchTaskID, t.fetchScene, t.sectionID, t.lastMsgIndex, ctx.Err()
 		}
 		pkt, rerr := readSSEPacket(rd)
 		if pkt != "" {
@@ -1657,9 +1878,9 @@ func (p *Provider) inlineAwaitFull(ctx context.Context, rd *bufio.Reader, timeou
 					if quota {
 						kind = provider.ErrQuota
 					}
-					return "", t.reasoning(), t.fetchTaskID, t.fetchScene, &provider.Error{Kind: kind, Msg: "上游失败: " + truncateRunes(errMsg, 300)}
+					return "", t.reasoning(), t.fetchTaskID, t.fetchScene, t.sectionID, t.lastMsgIndex, &provider.Error{Kind: kind, Msg: "上游失败: " + truncateRunes(errMsg, 300)}
 				}
-				return "", t.reasoning(), t.fetchTaskID, t.fetchScene, &provider.Error{Kind: provider.ErrUpstream, Msg: "上游流内错误: " + truncateRunes(errMsg, 300)}
+				return "", t.reasoning(), t.fetchTaskID, t.fetchScene, t.sectionID, t.lastMsgIndex, &provider.Error{Kind: provider.ErrUpstream, Msg: "上游流内错误: " + truncateRunes(errMsg, 300)}
 			}
 			if done {
 				break
@@ -1677,16 +1898,16 @@ func (p *Provider) inlineAwaitFull(ctx context.Context, rd *bufio.Reader, timeou
 		text = t.brief
 	}
 	if text == "" {
-		return "", t.reasoning(), t.fetchTaskID, t.fetchScene, &provider.Error{Kind: provider.ErrUpstream, Msg: "豆包回复为空"}
+		return "", t.reasoning(), t.fetchTaskID, t.fetchScene, t.sectionID, t.lastMsgIndex, &provider.Error{Kind: provider.ErrUpstream, Msg: "豆包回复为空"}
 	}
 	if kw, quota := hitFailKeyword(text); kw != "" {
 		kind := provider.ErrUpstream
 		if quota {
 			kind = provider.ErrQuota
 		}
-		return "", t.reasoning(), t.fetchTaskID, t.fetchScene, &provider.Error{Kind: kind, Msg: "上游失败: " + truncateRunes(text, 300)}
+		return "", t.reasoning(), t.fetchTaskID, t.fetchScene, t.sectionID, t.lastMsgIndex, &provider.Error{Kind: kind, Msg: "上游失败: " + truncateRunes(text, 300)}
 	}
-	return text, t.reasoning(), t.fetchTaskID, t.fetchScene, nil
+	return text, t.reasoning(), t.fetchTaskID, t.fetchScene, t.sectionID, t.lastMsgIndex, nil
 }
 
 // splitSSEPacket 拆 packet 为 event 名与合并后的 data 文本。
@@ -1714,9 +1935,14 @@ func (p *Provider) streamChat(ctx context.Context, a *model.Account, live *liveA
 	p.streamChatWithOpts(ctx, a, live, rm, useTools, false, 0, pw)
 }
 
-// streamChatWithOpts 统一流式引擎：支持内联 SSE 思考链（reasoning_content）+ 正文实时输出、
-// 异步 FETCH_STREAM（/chat/async/chunk_stream）续流、会话链兜底轮询、实时非阻塞 <tool_call> 解析与 Token 用量统计。
+// streamChatWithOpts 统一流式引擎（兼容无回调调用）。
 func (p *Provider) streamChatWithOpts(ctx context.Context, a *model.Account, live *liveAck, rm resolvedModel, useTools, multiTurn bool, promptTokens int, pw *io.PipeWriter) {
+	p.streamChatWithCallbacks(ctx, a, live, rm, useTools, multiTurn, promptTokens, pw, nil, nil)
+}
+
+// streamChatWithCallbacks 统一流式引擎：支持内联 SSE 思考链（reasoning_content）+ 正文实时输出、
+// 异步 FETCH_STREAM（/chat/async/chunk_stream）续流、会话链兜底轮询、实时非阻塞 <tool_call> 解析、Token 计量与多轮会话状态提交。
+func (p *Provider) streamChatWithCallbacks(ctx context.Context, a *model.Account, live *liveAck, rm resolvedModel, useTools, multiTurn bool, promptTokens int, pw *io.PipeWriter, onSuccess func(secID string, lastIdx *int64), onAbort func()) {
 	defer live.body.Close()
 	defer pw.CloseWithError(nil)
 
@@ -1753,6 +1979,9 @@ func (p *Provider) streamChatWithOpts(ctx context.Context, a *model.Account, liv
 		_, _ = pw.Write(append(append([]byte("data: "), raw...), '\n', '\n'))
 	}
 	fail := func(msg string) {
+		if onAbort != nil {
+			onAbort()
+		}
 		errPayload, _ := json.Marshal(map[string]any{"error": map[string]any{"message": msg, "type": "upstream_error"}})
 		_, _ = pw.Write(append(append([]byte("data: "), errPayload...), '\n', '\n'))
 		_, _ = pw.Write([]byte("data: [DONE]\n\n"))
@@ -1760,6 +1989,8 @@ func (p *Provider) streamChatWithOpts(ctx context.Context, a *model.Account, liv
 
 	filter := newToolStreamFilter(useTools, multiTurn)
 	var totalText, totalReason strings.Builder
+	var lastSecID string
+	var lastMsgIdx *int64
 	emittedAnyContent := false
 	pushText := func(s string) {
 		if s == "" {
@@ -1772,6 +2003,9 @@ func (p *Provider) streamChatWithOpts(ctx context.Context, a *model.Account, liv
 		}
 	}
 	finishStream := func() {
+		if onSuccess != nil {
+			onSuccess(lastSecID, lastMsgIdx)
+		}
 		tail, calls := filter.Finish()
 		if tail != "" {
 			emittedAnyContent = true
@@ -1802,6 +2036,13 @@ func (p *Provider) streamChatWithOpts(ctx context.Context, a *model.Account, liv
 			if pkt != "" {
 				event, data := splitSSEPacket(pkt)
 				addText, addReason, done, errMsg := acc.feedPacketFull(event, data)
+				if acc.sectionID != "" {
+					lastSecID = acc.sectionID
+				}
+				if acc.lastMsgIndex != nil {
+					v := *acc.lastMsgIndex
+					lastMsgIdx = &v
+				}
 				if errMsg != "" {
 					return false, "上游失败：" + errMsg
 				}
@@ -1839,6 +2080,9 @@ func (p *Provider) streamChatWithOpts(ctx context.Context, a *model.Account, liv
 	acc := &inlineTextAcc{}
 	ok, errMsg := consumeReader(live.read, acc)
 	if ctx.Err() != nil {
+		if onAbort != nil {
+			onAbort()
+		}
 		return
 	}
 	if ok && (acc.text() != "" || acc.brief != "") {
@@ -1852,6 +2096,9 @@ func (p *Provider) streamChatWithOpts(ctx context.Context, a *model.Account, liv
 			ok2, errMsg2 := consumeReader(ard, acc2)
 			abody.Close()
 			if ctx.Err() != nil {
+				if onAbort != nil {
+					onAbort()
+				}
 				return
 			}
 			if ok2 && (acc2.text() != "" || acc2.brief != "") {
@@ -1866,6 +2113,9 @@ func (p *Provider) streamChatWithOpts(ctx context.Context, a *model.Account, liv
 	// 异步工作任务模型兜底：轮询 /im/chain/single
 	if a != nil && rm.AgentMode == 1 {
 		p.streamTextWithToolsOpts(ctx, a, live.ack.ConversationID, modelName, useTools, promptTokens, pw)
+		if onSuccess != nil && ctx.Err() == nil {
+			onSuccess(lastSecID, lastMsgIdx)
+		}
 		return
 	}
 	if errMsg == "" {
