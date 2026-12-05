@@ -805,7 +805,11 @@ func (p *Provider) ChatStream(ctx context.Context, a *model.Account, modelName s
 		obj["request_id"] = uuid.NewString()
 	}
 	if _, ok := obj["session_id"].(string); !ok || obj["session_id"] == "" {
-		obj["session_id"] = uuid.NewString()
+		if sk := provider.SessionKeyFromContext(ctx); sk != "" {
+			obj["session_id"] = uuid.NewSHA1(uuid.NameSpaceOID, []byte("qwenwork:"+a.UID+":"+sk)).String()
+		} else {
+			obj["session_id"] = uuid.NewString()
+		}
 	}
 	// business.product 是网关定位模型目录的唯一开关（缺失 → 503 Model catalog unavailable）
 	if _, ok := obj["business"].(map[string]any); !ok {

@@ -25,6 +25,7 @@ type Scheduler struct {
 	// 定时签到、导入账号和面板按钮共用同一账号的在途操作。
 	checkinMu     sync.Mutex
 	checkins      map[[2]string]*checkinFlight
+	lastRetry     map[[2]string]time.Time
 	lastTokenDay  string
 	lastQuotaTick time.Time
 	quit          chan struct{}
@@ -41,17 +42,21 @@ func New(cfg *config.Config, p *pool.Pool, st *store.Store) *Scheduler {
 	return &Scheduler{
 		cfg:      cfg,
 		pool:     p,
-		st:       st,
-		checkins: map[[2]string]*checkinFlight{},
-		quit:     make(chan struct{}),
+		st:        st,
+		checkins:  map[[2]string]*checkinFlight{},
+		lastRetry: map[[2]string]time.Time{},
+		quit:      make(chan struct{}),
 	}
 }
 
-// Start 启动（阻塞前先跑一次额度刷新）。
+// Start 启动（阻塞前先跑一次额度刷新与未完成账号的当日补签）。
 func (s *Scheduler) Start() {
 	go func() {
-		// 启动即刷一轮额度
+		// 启动即刷一轮额度，并对今日尚未签到的账号自动补签
 		s.refreshAllQuotas()
+		if s.cfg.Schedule.CheckinEnabled {
+			s.tickCheckins()
+		}
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()
 		for {
@@ -99,8 +104,9 @@ func containsHour(hours []int, h int) bool {
 	return false
 }
 
-// tickCheckins 按账号检查落盘的签到记录，每个账号独立重试。
+// tickCheckins 按账号检查落盘的签到记录，每个账号独立重试（失败账号后台自动重试间隔 15 分钟，避免每分钟频刷；面板手动点击不受限）。
 func (s *Scheduler) tickCheckins() {
+	now := time.Now()
 	for _, a := range s.pool.Accounts() {
 		if a.Disabled || a.NeedsRelogin {
 			continue
@@ -108,6 +114,15 @@ func (s *Scheduler) tickCheckins() {
 		if r, ok := s.st.TodayCheckin(a.Provider, a.UID); ok && (r.OK || r.Already) {
 			continue
 		}
+		key := [2]string{a.Provider, a.UID}
+		s.checkinMu.Lock()
+		prev := s.lastRetry[key]
+		if !prev.IsZero() && now.Sub(prev) < 15*time.Minute {
+			s.checkinMu.Unlock()
+			continue
+		}
+		s.lastRetry[key] = now
+		s.checkinMu.Unlock()
 		go s.CheckinAccount(a)
 	}
 }
@@ -155,13 +170,17 @@ func (s *Scheduler) checkinAccount(a *model.Account) *model.CheckinResult {
 	if !ok {
 		return &model.CheckinResult{OK: false, Message: "未知平台"}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
+	prevNick, prevSeed, prevCookie := a.Nickname, a.DoubaoSeed, a.WebCookie
 	var res *model.CheckinResult
 	if _, err := s.pool.EnsureFreshToken(ctx, a); err != nil {
 		res = &model.CheckinResult{Message: err.Error()}
 	} else {
 		r, err := pr.Checkin(ctx, a)
+		if (a.Nickname != prevNick && a.Nickname != "") || a.DoubaoSeed != prevSeed || (a.WebCookie != prevCookie && a.WebCookie != "") {
+			_ = s.pool.SaveAccount(a)
+		}
 		switch {
 		case errors.Is(err, provider.ErrNotSupported):
 			res = &model.CheckinResult{Info: true, Message: "该平台无每日签到"}
@@ -231,10 +250,14 @@ func (s *Scheduler) refreshQuota(a *model.Account) {
 	if _, err := s.pool.EnsureFreshToken(ctx, a); err != nil {
 		return
 	}
+	prevNick, prevSeed, prevCookie := a.Nickname, a.DoubaoSeed, a.WebCookie
 	q, err := pr.Quota(ctx, a)
 	if err != nil {
 		log.Printf("SCHED: [%s] 额度刷新失败: %v", a.Provider+"/"+label(a), err)
 		return
+	}
+	if (a.Nickname != prevNick && a.Nickname != "") || a.DoubaoSeed != prevSeed || (a.WebCookie != prevCookie && a.WebCookie != "") {
+		_ = s.pool.SaveAccount(a)
 	}
 	s.st.SetQuota(q)
 }

@@ -1,6 +1,10 @@
 data/
 chinacpa.exe
+chinacpa_*.exe
+*.test
+*.test.exe
 *.log
+logs/
 config.json
 dist/
 models.json
@@ -19,3 +23,11 @@ rail-rs/target/
 
 # ZCode 本地会话状态（工具产物，不入库）
 .mimosa/
+
+# 运行时数据（源码与运行目录合并后产生，含账号凭证，绝不能入库）
+accounts/
+usage/
+state.json
+channel_stats.json
+server.err.log
+拷贝/

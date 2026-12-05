@@ -58,7 +58,8 @@ func (g *Gateway) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "translate_error", err.Error())
 		return
 	}
-	route, rerr := g.pool.ResolveRoute(r.Context(), probe.Model)
+	skey := sessionKeyOfRequest(r, inbound)
+	route, rerr := g.pool.ResolveRouteWithSession(r.Context(), probe.Model, skey)
 	if rerr != nil {
 		writeErr(w, http.StatusBadRequest, "model_not_found", rerr.Error())
 		return
@@ -70,7 +71,7 @@ func (g *Gateway) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	t0 := time.Now()
 	client := clientFromUA(r.Header.Get("User-Agent"))
-	st := g.callRoutedStream(r.Context(), w, route, streamBody, "responses", sessionKeyOf(inbound), client)
+	st := g.callRoutedStream(r.Context(), w, route, streamBody, "responses", skey, client)
 	if st == nil {
 		return
 	}
@@ -94,7 +95,7 @@ func (g *Gateway) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, "upstream_error", aerr.Error())
 		return
 	}
-	u := g.recordFromJSON(st.pid, st.acct.UID, probe.Model, full)
+	u := g.recordFromJSON(st.pid, st.acct.UID, pub, full)
 	totalMS := time.Since(t0).Milliseconds()
 	g.logReq("responses", pub, st.pid, st.acct.UID, client, false, u, true, "", st.attempts, totalMS, totalMS, reported, afinish)
 	out := responsestl.ConvertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(
@@ -124,12 +125,15 @@ func (g *Gateway) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicErr(w, http.StatusBadRequest, "invalid_request_error", "请求体非法或缺少 model")
 		return
 	}
-	openAIBody, err := claudetl.ConvertClaudeRequestToOpenAI(probe.Model, inbound, true)
+	// 保留历史 assistant thinking → reasoning_content：国产推理模型（DeepSeek / GLM-5 / Kimi 等）
+	// 在多步工具调用中把思考块计入前缀序列，剥离会导致每轮尾部 KV 缓存断链重算。
+	openAIBody, err := claudetl.ConvertClaudeRequestToOpenAIWithCompat(probe.Model, inbound, true)
 	if err != nil {
 		writeAnthropicErr(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	route, rerr := g.pool.ResolveRoute(r.Context(), probe.Model)
+	skey := sessionKeyOfRequest(r, inbound)
+	route, rerr := g.pool.ResolveRouteWithSession(r.Context(), probe.Model, skey)
 	if rerr != nil {
 		writeAnthropicErr(w, http.StatusBadRequest, "invalid_request_error", rerr.Error())
 		return
@@ -141,7 +145,7 @@ func (g *Gateway) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	t0 := time.Now()
 	client := clientFromUA(r.Header.Get("User-Agent"))
-	st := g.callRoutedStream(r.Context(), w, route, streamBody, "messages", sessionKeyOf(inbound), client)
+	st := g.callRoutedStream(r.Context(), w, route, streamBody, "messages", skey, client)
 	if st == nil {
 		return
 	}
@@ -165,7 +169,7 @@ func (g *Gateway) handleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicErr(w, http.StatusBadGateway, "api_error", aerr.Error())
 		return
 	}
-	u := g.recordFromJSON(st.pid, st.acct.UID, probe.Model, full)
+	u := g.recordFromJSON(st.pid, st.acct.UID, pub, full)
 	totalMS := time.Since(t0).Milliseconds()
 	g.logReq("messages", pub, st.pid, st.acct.UID, client, false, u, true, "", st.attempts, totalMS, totalMS, reported, afinish)
 	out := claudetl.ConvertOpenAIResponseToClaudeNonStream(

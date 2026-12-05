@@ -22,14 +22,19 @@ func timeNowMs() int64 { return time.Now().UnixMilli() }
 
 // 平台档案（doubao 站点；aid/botId/pcVersion 为协议关键常量，上游升级可能变动）。
 const (
-	dbOrigin    = "https://www.doubao.com"
-	dbAid       = "497858"
-	dbPcVersion = "3.39.2"
-	dbBotID     = "7338286299411103781"
+	dbOrigin        = "https://www.doubao.com"
+	dbAid           = "497858"
+	dbDesktopAid    = "582478"  // 豆包 PC 桌面端 aid（"今日签到领 200 额度"与工作任务全模型合集）
+	dbWorkAid       = "1044603" // 豆包工作（DoubaoWork）客户端 aid（同源共享账号、额度与签到活动）
+	dbPcVersion     = "3.39.2"
+	dbWorkPcVersion = "3.48.5"
+	dbBotID         = "7338286299411103781"
 
 	dbVersionCode = "20800"
 
 	blockTypeText       = 10000
+	blockTypeCode       = 10008
+	blockTypeThinking   = 10040
 	blockTypeAttachment = 10052
 
 	abilityTypeVideo  = 17
@@ -101,10 +106,16 @@ func flowTrace() string { return "04-" + hexToken(8) + "-" + hexToken(4) + "-01"
 
 // ── query 构造 ───────────────────────────────────────────
 
-// deviceIDs 账号设备标识（导入时生成、落盘）。
+// deviceIDs 账号设备标识（扫码登录提取原生客户端 did/iid 与持久配置目录，或向 api-normal.doubao.com 注册落盘）。
 type deviceIDs struct {
-	DeviceID string `json:"device_id"`
-	WebID    string `json:"web_id"`
+	DeviceID     string `json:"device_id"`
+	WebID        string `json:"web_id"`
+	InstallID    string `json:"iid,omitempty"`
+	ClientAid    string `json:"client_aid,omitempty"`
+	ClientVer    string `json:"client_ver,omitempty"`
+	ProfileDir   string `json:"profile_dir,omitempty"`
+	Registered   bool   `json:"registered,omitempty"`
+	RegisteredV2 bool   `json:"registered_v2,omitempty"`
 }
 
 // commonQuery /chat/completion 与 /im/chain/single 等共用 query（use-olympus-account 是关键开关）。
@@ -135,6 +146,58 @@ func commonQuery(ids deviceIDs, fp, region, msToken string) url.Values {
 		q.Set("msToken", msToken)
 	}
 	q.Set("use-olympus-account", "1")
+	return q
+}
+
+// desktopQuery 豆包 PC 桌面端（aid=582478）公共 query，对齐真实 Doubao.exe 客户端请求参数：
+// 桌面端签到（/alice/ug/campaign/landing/*）、订阅与活动额度（/alice/commerce/sale/subscription/quota/*）
+// 依赖 client_platform=pc_client、doubao_device_platform=desktop、os=windows 等完整桌面环境参数。
+func desktopQuery(ids deviceIDs, fp, region, msToken string) url.Values {
+	ver := "2.37.18"
+	if ids.ClientAid == dbDesktopAid && ids.ClientVer != "" {
+		ver = ids.ClientVer
+	}
+	if fp == "" && ids.DeviceID != "" {
+		fp = "verify_" + ids.DeviceID
+	}
+	q := commonQuery(ids, fp, region, msToken)
+	q.Set("aid", dbDesktopAid)
+	q.Set("real_aid", dbDesktopAid)
+	q.Set("pc_version", ver)
+	q.Set("doubao_pc_version", ver)
+	q.Set("update_version_code", "2371800")
+	q.Set("device_platform", "web")
+	q.Set("doubao_device_platform", "desktop")
+	q.Set("os", "windows")
+	q.Set("web_platform", "desktop")
+	q.Set("runtime", "web")
+	q.Set("runtime_version", ver)
+	q.Set("client_platform", "pc_client")
+	q.Set("chromium_version", "147.0.7727.149")
+	q.Set("channel", "win")
+	if ids.DeviceID != "" {
+		q.Set("tea_uuid", ids.DeviceID)
+	}
+	if ids.InstallID != "" {
+		q.Set("iid", ids.InstallID)
+	}
+	return q
+}
+
+// workQuery 豆包工作客户端（DoubaoWork, aid=1044603, web_platform=work_desktop）公共 query。
+func workQuery(ids deviceIDs, fp, region, msToken string) url.Values {
+	ver := "2.39.21"
+	if ids.ClientAid == dbWorkAid && ids.ClientVer != "" {
+		ver = ids.ClientVer
+	}
+	q := desktopQuery(ids, fp, region, msToken)
+	q.Set("aid", dbWorkAid)
+	q.Set("real_aid", dbWorkAid)
+	q.Set("pc_version", ver)
+	q.Set("doubao_pc_version", ver)
+	q.Set("runtime_version", ver)
+	q.Set("update_version_code", "2392100")
+	q.Set("web_platform", "work_desktop")
 	return q
 }
 
@@ -244,7 +307,7 @@ func submitPayload(conversationID, prompt string, ability map[string]any, deepTh
 			"sub_conv_firstmet_type":        "1",
 			"collection_id":                 "",
 			"conversation_init_option":      `{"need_ack_conversation":true}`,
-			"commerce_credit_config_enable": "0",
+			"commerce_credit_config_enable": "1",
 		},
 	}
 	if ability != nil {
@@ -253,19 +316,71 @@ func submitPayload(conversationID, prompt string, ability map[string]any, deepTh
 	return payload
 }
 
-// textSubmitPayload 文本对话顶层 payload：在 submitPayload 基础上写入模型选择三元组
-// （ext.model_item_key / option.agent_mode / option.need_deep_think）。
-// rm.AgentMode==0（回落快速）时与旧 submitPayload 形态一致，向后兼容。
+// textSubmitPayload 文本与工作任务顶层 payload：完整对齐豆包 / 豆包工作客户端 uplink.ts（biz.pak rid=2712），
+// 同步写入 ext.{model_item_key, agent_mode, use_deep_think, commerce_credit_config_enable} 与
+// option.{conversation_mode, agent_mode, need_deep_think, model_config, aggregate_params, conversation_init_ext}，
+// 原生支持全部 person-* 第三方模型（item_id=10001）、推理强度（reasoning_effort）与签到 200 额度抵扣。
 func textSubmitPayload(conversationID, prompt string, rm resolvedModel) map[string]any {
 	p := submitPayload(conversationID, prompt, nil, rm.DeepThink != 0)
+	effort := rm.effectiveEffort()
+	effortStr := ""
+	if effort > 0 {
+		effortStr = strconv.Itoa(effort)
+	}
 	if opt, ok := p["option"].(map[string]any); ok {
 		opt["need_deep_think"] = rm.DeepThink
+		opt["support_lazy_fetch_stream"] = true
+		if rm.ConvMode > 0 {
+			opt["conversation_mode"] = rm.ConvMode
+		}
 		if rm.AgentMode != 0 {
 			opt["agent_mode"] = rm.AgentMode
+		}
+		if rm.ModelItemKey != "" {
+			mc := map[string]any{
+				"model_item_key":     rm.ModelItemKey,
+				"model_extra_params": map[string]any{},
+			}
+			if effort > 0 {
+				mc["reasoning_effort"] = effort
+			}
+			opt["model_config"] = mc
+			agentModeStr := ""
+			if rm.AgentMode != 0 {
+				agentModeStr = strconv.Itoa(rm.AgentMode)
+			}
+			convModeStr := ""
+			if rm.ConvMode > 0 {
+				convModeStr = strconv.Itoa(rm.ConvMode)
+			}
+			opt["aggregate_params"] = map[string]any{
+				"conversation_mode": convModeStr,
+				"mode_id":           rm.ModeID,
+				"model_item_key":    rm.ModelItemKey,
+				"agent_mode":        agentModeStr,
+				"reasoning_effort":  effortStr,
+				"provider_id":       "",
+			}
+			if conversationID == "" {
+				initExt := map[string]any{
+					"model_item_key": rm.ModelItemKey,
+				}
+				if rm.ModeID != "" {
+					initExt["mode_id"] = rm.ModeID
+				}
+				if effortStr != "" {
+					initExt["reasoning_effort"] = effortStr
+				}
+				opt["conversation_init_ext"] = initExt
+			}
 		}
 	}
 	if ext, ok := p["ext"].(map[string]any); ok && rm.ModelItemKey != "" {
 		ext["model_item_key"] = rm.ModelItemKey
+		if rm.AgentMode != 0 {
+			ext["agent_mode"] = strconv.Itoa(rm.AgentMode)
+		}
+		ext["use_deep_think"] = strconv.Itoa(rm.DeepThink)
 	}
 	return p
 }
@@ -349,8 +464,9 @@ var dbAuthErrorCodes = map[int64]bool{710012001: true}
 // 归类 ErrRate 短冷却、不罚号；命中常伴随 verify 挑战（滑块），由人工在网页端过一次即可。
 var dbRiskErrorCodes = map[int64]bool{710022002: true, 710022004: true}
 
-// classifyJSONErrorBody 响应开头是 JSON 错误对象（而非 SSE event）时归类：
+// classifyJSONErrorBody 响应开头是 JSON 错误对象（或 STREAM_ERROR data）时归类：
 // 登录失效 → ErrAuth（账号池标记需重新登录）；风控/限流 → ErrRate（短冷却不罚号）；
+// 参数超限/非法（710020202）→ ErrClient（HTTP 400，避免客户端按 502 死循环重试）；
 // 其余错误 → ErrUpstream；不是错误对象返回 nil，交回上层按 SSE 解析。
 func classifyJSONErrorBody(text string) *provider.Error {
 	t := strings.TrimSpace(text)
@@ -358,25 +474,46 @@ func classifyJSONErrorBody(text string) *provider.Error {
 		return nil
 	}
 	var probe struct {
-		Code    int64  `json:"code"`
-		Msg     string `json:"msg"`
-		Message string `json:"message"`
+		Code      int64  `json:"code"`
+		Msg       string `json:"msg"`
+		Message   string `json:"message"`
+		ErrorCode int64  `json:"error_code"`
+		ErrorMsg  string `json:"error_msg"`
 	}
 	if json.Unmarshal([]byte(t), &probe) != nil {
 		return nil
 	}
-	if dbRiskErrorCodes[probe.Code] {
-		return &provider.Error{Kind: provider.ErrRate,
-			Msg: "豆包风控限流（" + probe.Msg + "）：请求过密或需滑块验证，稍后自动重试；持续失败请到 www.doubao.com 网页端过一次验证"}
+	code := probe.Code
+	if code == 0 {
+		code = probe.ErrorCode
 	}
-	if dbAuthErrorCodes[probe.Code] || strings.Contains(probe.Msg+probe.Message, "登录已过期") ||
-		strings.Contains(probe.Msg+probe.Message, "login invalid") {
+	msg := probe.Msg
+	if msg == "" {
+		msg = probe.ErrorMsg
+	}
+	if msg == "" {
+		msg = probe.Message
+	}
+	if dbRiskErrorCodes[code] {
+		if code == 710022004 || strings.Contains(t, `"verify"`) {
+			return &provider.Error{Kind: provider.ErrRate, Status: 429, Code: fmt.Sprint(code),
+				Msg: "豆包触发高频人机验证（" + fmt.Sprint(code) + "）：请在 www.doubao.com 网页端或豆包桌面客户端任意发一条消息完成一次验证即可恢复"}
+		}
+		return &provider.Error{Kind: provider.ErrRate, Status: 429, Code: fmt.Sprint(code),
+			Msg: "豆包请求频率过快（" + msg + "）：请稍候片刻再试"}
+	}
+	if dbAuthErrorCodes[code] || strings.Contains(msg+probe.Message, "登录已过期") ||
+		strings.Contains(msg+probe.Message, "login invalid") {
 		return &provider.Error{Kind: provider.ErrAuth,
 			Msg: "豆包登录已过期，请重新扫码导入凭证"}
 	}
-	if probe.Code != 0 {
-		return &provider.Error{Kind: provider.ErrUpstream,
-			Msg: fmt.Sprintf("上游错误 %d: %s", probe.Code, truncateRunes(probe.Msg, 160))}
+	if code == 710020202 {
+		return &provider.Error{Kind: provider.ErrClient, Status: 400, Code: "710020202",
+			Msg: "豆包请求参数或输入长度超限（common invalid param）"}
+	}
+	if code != 0 {
+		return &provider.Error{Kind: provider.ErrUpstream, Code: fmt.Sprint(code),
+			Msg: fmt.Sprintf("上游错误 %d: %s", code, truncateRunes(msg, 160))}
 	}
 	return nil
 }
@@ -440,11 +577,19 @@ func parseSseAck(text string) (*sseAck, error) {
 // ── 会话链解析 ───────────────────────────────────────────
 
 type chainBlock struct {
-	BlockType int `json:"block_type"`
+	BlockID   string `json:"block_id"`
+	ParentID  string `json:"parent_id"`
+	BlockType int    `json:"block_type"`
 	Content   struct {
 		TextBlock struct {
 			Text string `json:"text"`
 		} `json:"text_block"`
+		CodeBlock struct {
+			Code string `json:"code"`
+		} `json:"code_block"`
+		ThinkBlock struct {
+			Text string `json:"text"`
+		} `json:"think_block"`
 		CreationBlock struct {
 			Creations []creationItem `json:"creations"`
 		} `json:"creation_block"`
@@ -502,33 +647,60 @@ type chainResponse struct {
 	} `json:"downlink_body"`
 }
 
-// parseConversationText 最新一条非空助手文本（无则空串）。
-func parseConversationText(resp *chainResponse) string {
-	newest := ""
+// parseConversationReply 提取最新一条非空助手消息的正文与思考链（无则空串）。
+// 豆包思考链结构（15356.js）：BLOCK_THINKING(10040) 为父容器，子思考文本为 parent_id 非空（且 !="0"）
+// 的 BLOCK_TEXT(10000)；最终回复正文为根级（parent_id=="" || "0"）的 BLOCK_TEXT/BLOCK_CODE。
+func parseConversationReply(resp *chainResponse) (answer, reasoning string) {
 	var newestIdx float64 = -1 << 30
 	for i := range resp.DownlinkBody.PullSingeChainDownlinkBody.Messages {
 		m := &resp.DownlinkBody.PullSingeChainDownlinkBody.Messages[i]
 		if m.UserType != conversationUserAssistant {
 			continue
 		}
-		text := ""
+		var textBuf, thinkBuf strings.Builder
+		thinkIDs := map[string]bool{}
 		for _, b := range m.blocks() {
-			if b.BlockType == blockTypeText && strings.TrimSpace(b.Content.TextBlock.Text) != "" {
-				text = b.Content.TextBlock.Text
+			switch b.BlockType {
+			case blockTypeThinking:
+				if b.BlockID != "" {
+					thinkIDs[b.BlockID] = true
+				}
+				if b.Content.ThinkBlock.Text != "" {
+					thinkBuf.WriteString(b.Content.ThinkBlock.Text)
+				} else if b.Content.TextBlock.Text != "" {
+					thinkBuf.WriteString(b.Content.TextBlock.Text)
+				}
+			case blockTypeText:
+				p := strings.TrimSpace(b.ParentID)
+				if (p != "" && p != "0") || thinkIDs[p] {
+					thinkBuf.WriteString(b.Content.TextBlock.Text)
+				} else {
+					textBuf.WriteString(b.Content.TextBlock.Text)
+				}
+			case blockTypeCode:
+				if b.Content.CodeBlock.Code != "" {
+					textBuf.WriteString(b.Content.CodeBlock.Code)
+				}
 			}
 		}
-		if text == "" {
+		text := textBuf.String()
+		think := thinkBuf.String()
+		if strings.TrimSpace(text) == "" && strings.TrimSpace(think) == "" {
 			continue
 		}
-		if m.IndexInConv > newestIdx {
+		if m.IndexInConv >= newestIdx || (answer == "" && reasoning == "") {
 			newestIdx = m.IndexInConv
-			newest = text
-		}
-		if newest == "" {
-			newest = text
+			answer = text
+			reasoning = think
 		}
 	}
-	return newest
+	return answer, reasoning
+}
+
+// parseConversationText 最新一条非空助手正文（无则空串）。
+func parseConversationText(resp *chainResponse) string {
+	ans, _ := parseConversationReply(resp)
+	return ans
 }
 
 // creationResult 生成产物（视频或图片）。
@@ -654,17 +826,34 @@ const (
 )
 
 type resolvedModel struct {
-	Public   string // 对外 ID
-	Upstream string // 上游 ability_param 用名
-	Kind     modelKind
-	// 以下仅文本模型有意义：网页端"模型选择"三元组（实测回显 commerce_model_data_v1 验证）。
-	// ModelItemKey → payload ext.model_item_key；AgentMode → option.agent_mode；
-	// DeepThink → option.need_deep_think（0 快速 / 3 专家 / 4 工作任务 / 5 Pro）。
-	// Window → 对外 context_window（面板/客户端展示）。
-	ModelItemKey string
-	AgentMode    int
-	DeepThink    int
-	Window       int
+	Public      string // 对外 ID
+	Name        string // 面板展示名
+	Description string // 官方简介
+	Upstream    string // 上游 ability_param 用名（图片/视频）
+	Kind        modelKind
+	// 以下仅文本/工作任务模型使用（对齐客户端 menu_conf_v2 与 uplink.ts）：
+	// ModelItemKey → ext.model_item_key / option.model_config.model_item_key；
+	// AgentMode → option.agent_mode（1 工作任务 / 2 日常对话）；
+	// DeepThink → option.need_deep_think（0 快速 / 3 专家 / 5 Pro / 9 自动 / 10001 第三方及 2.1 Lite）；
+	// ModeID → "1" 对话 / "3" 工作任务；ConvMode → 1 对话 / 2 工作任务。
+	ModelItemKey    string
+	AgentMode       int
+	DeepThink       int
+	ModeID          string
+	ConvMode        int
+	Window          int
+	MaxOut          int
+	Credits         string // 计费倍率标签（如 "限时优惠 0.01x"、"新上线 0.80x"、"小额免费"）
+	Efforts         []int  // 支持的 reasoning_effort 枚举集合
+	DefaultEffort   int    // 默认推理强度（0 = 不传）
+	ReasoningEffort int    // 本次请求选定的推理强度（0 = 取 DefaultEffort）
+}
+
+func (rm resolvedModel) effectiveEffort() int {
+	if rm.ReasoningEffort > 0 {
+		return clampEffort(rm.ReasoningEffort, rm.Efforts, rm.DefaultEffort)
+	}
+	return rm.DefaultEffort
 }
 
 var imageModels = []resolvedModel{
@@ -690,28 +879,70 @@ var videoModelMaxDuration = map[string]int{
 
 const textModelID = "doubao-chat"
 
-// textModels 网页"模型选择"菜单反带的对话模型（参数为实测线上 payload 三元组）。
-// doubao-chat 作为"快速"的别名保留（向后兼容存量配置）；未知名回落快速（原行为）。
-var textModels = []resolvedModel{
-	{Public: "doubao-fast", Upstream: "", Kind: modelText, ModelItemKey: "0", AgentMode: 2, DeepThink: 0, Window: 131072},
-	{Public: textModelID, Upstream: "", Kind: modelText, ModelItemKey: "0", AgentMode: 2, DeepThink: 0, Window: 131072},
-	{Public: "doubao-expert", Upstream: "", Kind: modelText, ModelItemKey: "3", AgentMode: 2, DeepThink: 3, Window: 128000},
-	{Public: "doubao-2.1-lite", Upstream: "", Kind: modelText, ModelItemKey: "seed-lite-7b", AgentMode: 1, DeepThink: 4, Window: 256000},
-	{Public: "doubao-2.1-pro", Upstream: "", Kind: modelText, ModelItemKey: "5", AgentMode: 1, DeepThink: 5, Window: 256000},
-	{Public: "doubao-auto", Upstream: "", Kind: modelText, ModelItemKey: "9", AgentMode: 1, DeepThink: 4, Window: 256000},
+// textModelByName 查内置对话/工作任务模型表；支持 -low/-medium/-high/-xhigh/-max 推理后缀与原始 person-* 键。
+func textModelByName(name string) resolvedModel {
+	return textModelByNameFrom(name, builtinTextModels)
 }
 
-// textModelByName 查文本模型表；未命中返回快速（AgentMode=2 走内联流）。
-func textModelByName(name string) resolvedModel {
-	key := normalizeKey(name)
-	for _, m := range textModels {
-		if normalizeKey(m.Public) == key {
+func textModelByNameFrom(name string, catalog []resolvedModel) resolvedModel {
+	matchOne := func(candidate string) (resolvedModel, bool) {
+		key := normalizeKey(candidate)
+		if key == "" {
+			return resolvedModel{}, false
+		}
+		for _, m := range catalog {
+			if normalizeKey(m.Public) == key || (m.ModelItemKey != "" && len(candidate) > 1 && normalizeKey(m.ModelItemKey) == key) {
+				return m, true
+			}
+		}
+		for _, m := range catalog {
+			if m.Name != "" && normalizeKey(m.Name) == key {
+				return m, true
+			}
+		}
+		return resolvedModel{}, false
+	}
+
+	if m, ok := matchOne(name); ok {
+		return m
+	}
+	if base, eff := splitEffortSuffix(name); eff > 0 {
+		if m, ok := matchOne(base); ok {
+			m.ReasoningEffort = clampEffort(eff, m.Efforts, m.DefaultEffort)
 			return m
 		}
 	}
-	fast := textModels[0]
-	fast.Public = name
-	return fast
+	// 透传上游新上线的原始 person-* 模型键（如 person-deepseek-v4-2）：自动按工作任务网关协议（item_id=10001）路由
+	trimmed := strings.TrimSpace(name)
+	base, eff := splitEffortSuffix(trimmed)
+	if strings.HasPrefix(strings.ToLower(base), "person-") {
+		defEff := effortHigh
+		if eff > 0 {
+			defEff = eff
+		}
+		return resolvedModel{
+			Public:          trimmed,
+			Kind:            modelText,
+			ModelItemKey:    base,
+			AgentMode:       1,
+			DeepThink:       10001,
+			ModeID:          "3",
+			ConvMode:        2,
+			Window:          256000,
+			MaxOut:          32768,
+			DefaultEffort:   effortHigh,
+			ReasoningEffort: defEff,
+		}
+	}
+	// 未知名回落快速（保持既有兼容语义）
+	for _, m := range builtinTextModels {
+		if m.Public == "doubao-fast" {
+			fast := m
+			fast.Public = name
+			return fast
+		}
+	}
+	return resolvedModel{Public: name, Kind: modelText, ModelItemKey: "0", AgentMode: 2, DeepThink: 0, ModeID: "1", ConvMode: 1, Window: 131072}
 }
 
 // normalizeKey 模型名归一化比较键：小写、去掉空格与 . _ - 。

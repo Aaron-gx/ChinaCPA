@@ -137,3 +137,22 @@ type Provider interface {
 func NewRequest(ctx context.Context, method, url string, body io.Reader) (*http.Request, error) {
 	return http.NewRequestWithContext(ctx, method, url, body)
 }
+
+type sessionKeyCtxKey struct{}
+
+// WithSessionKey 将网关提取的会话标识注入 context，供各 Provider 构造稳定的会话头或缓存键。
+func WithSessionKey(ctx context.Context, key string) context.Context {
+	if key == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, sessionKeyCtxKey{}, key)
+}
+
+// SessionKeyFromContext 从 context 读取网关注入的会话标识（未设置时返回空串）。
+func SessionKeyFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(sessionKeyCtxKey{}).(string)
+	return v
+}

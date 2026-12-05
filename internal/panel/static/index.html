@@ -1206,7 +1206,7 @@ section h2{letter-spacing:0.04em !important}
         <div class="view-status" id="gqCount"></div>
       </div>
       <section>
-        <div class="hint" style="margin-bottom:16px;font-size:13.5px;line-height:2">因豆包服务商未开放公开配额查询端点，本模块采用<b>本地实例级日用量审计</b>机制（按提交成功事件原子计数：图片以张计、视频以条计、文本以次计；跨日自动归零）。当单一实例达到限额阈值时，网关将自动置入冷却隔离并触发故障转移至备用实例。每日阈值可在 <code>config.json</code> 中的 <code>doubao.image_daily_limit</code> 及 <code>doubao.video_daily_limit</code> 进行配置。</div>
+        <div class="hint" style="margin-bottom:16px;font-size:13.5px;line-height:2">豆包 / 豆包工作的<b>工作任务积分额度</b>（套餐总额 + 每日签到活动激励包）已在「账号管理」总表实时同步展示；本页专门提供<b>多模态生成日限额审计</b>（按提交成功事件原子计数：图片以张计、视频以条计、对话以次计，跨日自动归零）。当单实例达到日生图/生视频阈值时，网关自动冷却并故障转移至备用实例；阈值可在 <code>config.json</code> 的 <code>doubao.image_daily_limit</code> 与 <code>doubao.video_daily_limit</code> 中配置。</div>
         <div class="tblwrap">
         <table id="genQuotaTable">
           <thead><tr>
@@ -1321,7 +1321,10 @@ section h2{letter-spacing:0.04em !important}
         <div class="t" style="color:var(--purple)">Qwen 通义</div><div class="d">chat.qwen.ai<br>粘贴 token 导入（OAuth 已下线）</div>
       </div>
       <div class="prov-card" onclick="startLogin('trae')">
-        <div class="t" style="color:var(--accent)">Trae</div><div class="d">字节 SOLO 通道<br>授权回调自动纳管</div>
+        <div class="t" style="color:var(--accent)">Trae CN（豆包口）</div><div class="d">新版豆包通行证统一口<br>回调自动纳管与每日签到</div>
+      </div>
+      <div class="prov-card" onclick="startLogin('trae','legacy')">
+        <div class="t" style="color:var(--accent)">Trae（旧版独立口）</div><div class="d">旧版独立登录口<br>独立积分池与每日签到</div>
       </div>
       <div class="prov-card" onclick="startLogin('qoder')">
         <div class="t" style="color:var(--teal)">Qoder 国内版</div><div class="d">qoder.com.cn<br>自动授权登录</div>
@@ -1333,14 +1336,14 @@ section h2{letter-spacing:0.04em !important}
         <div class="t" style="color:var(--pink)">千问办公</div><div class="d">QwenWork 阿里<br>钉钉扫码授权登录</div>
       </div>
       <div class="prov-card" onclick="startLogin('doubao')">
-        <div class="t" style="color:var(--accent2)">豆包 Doubao</div><div class="d">doubao.com<br>App 扫码自动纳管 · 文/图/视频</div>
+        <div class="t" style="color:var(--accent2)">豆包 / 豆包工作</div><div class="d">同源共享账号与 +200 签到额度<br>面板内直扫免弹窗 · 20+ 全系模型</div>
       </div>
     </div>
     <div id="loginFlow"></div>
     <div style="margin-top:18px;border-top:1px solid var(--border);padding-top:16px">
       <div style="font-weight:600;margin-bottom:4px;font-size:13px">或直接导入服务商鉴权凭据</div>
       <p class="hint" id="importHint">WorkBuddy：refreshToken / auth 文件 JSON（国际版选「WorkBuddy 国际」）；Qwen：<code>邮箱:密码</code> 自动凭据认证（推荐，免提取）或完整 Cookie 标头（高稳定性，包含 token=）；Trae：refreshToken（国际版加前缀 global:）；Qoder：控制台 PAT（国际版前缀 global:）；千问办公：ory_rt_ 开头的 refresh token；豆包：www.doubao.com 任一请求的完整 Cookie 标头（需含 s_v_web_id 与 sessionid）。</p>
-      <select id="importProv" style="margin-right:8px">
+      <select id="importProv" style="margin-right:8px" onchange="syncImportHint()">
         <option value="workbuddy">WorkBuddy 国内</option>
         <option value="workbuddy-intl">WorkBuddy 国际</option>
         <option value="qwen">Qwen</option>
@@ -1759,7 +1762,7 @@ function renderKPI(o){
 function renderCapCards(o){
   const el=$('#dashCap');if(!el)return;
   const accs=o.accounts||[];
-  let dbImagesUsed=0,dbImagesLimit=0,dbVideosUsed=0,dbVideosLimit=0,dbCount=0;
+  let dbImagesUsed=0,dbImagesLimit=0,dbVideosUsed=0,dbVideosLimit=0,dbWorkCredits=0,dbHasCredits=false,dbCount=0;
   accs.filter(a=>a.provider==='doubao').forEach(a=>{
     dbCount++;
     const d=(a.quota&&a.quota.detail)||{};
@@ -1767,6 +1770,7 @@ function renderCapCards(o){
     dbImagesLimit+=(d.images_limit||0);
     dbVideosUsed+=(d.videos_used_today||0);
     dbVideosLimit+=(d.videos_limit||0);
+    if(d.work_credits!=null){dbWorkCredits+=Number(d.work_credits||0);dbHasCredits=true}
   });
 
   const cards=[
@@ -1775,7 +1779,7 @@ function renderCapCards(o){
     {pid:'qwen',name:'Qwen',unit:'次/天',val:o.qwen_remaining||0,count:(o.provider_count||{})['qwen']||0},
     {pid:'qoder',name:'Qoder',unit:'credits',val:o.qoder_remaining||0,count:((o.provider_count||{})['qoder']||0)+((o.provider_count||{})['qoder-intl']||0)},
     {pid:'qwenwork',name:'千问办公',unit:'积分',val:o.qwenwork_remaining||0,count:(o.provider_count||{})['qwenwork']||0},
-    {pid:'doubao',name:'豆包',unit:'次',val:dbImagesLimit>0?(dbImagesLimit-dbImagesUsed):dbCount,isDoubao:true,dbData:{imagesUsed:dbImagesUsed,imagesLimit:dbImagesLimit,videosUsed:dbVideosUsed,videosLimit:dbVideosLimit},count:dbCount}
+    {pid:'doubao',name:'豆包',unit:'次',val:dbImagesLimit>0?(dbImagesLimit-dbImagesUsed):dbCount,isDoubao:true,dbData:{imagesUsed:dbImagesUsed,imagesLimit:dbImagesLimit,videosUsed:dbVideosUsed,videosLimit:dbVideosLimit,workCredits:dbWorkCredits,hasCredits:dbHasCredits},count:dbCount}
   ];
 
   el.innerHTML=cards
@@ -1789,14 +1793,15 @@ function renderCapCards(o){
     const tagCls=PROV_TAG[c.pid]||'plain';
     const countBadge=c.count?`<span class="tag ${tagCls}" style="padding:1px 7px;font-size:10.5px">${c.count} 实例</span>`:'<span class="tag plain" style="padding:1px 7px;font-size:10.5px">未接入</span>';
 
-    // 豆包：图/视频合并显示为一行
+    // 豆包：工作任务额度 + 图/视频合并显示
     if(c.isDoubao){
       const d=c.dbData;
+      const credTxt=d.hasCredits?`额度 ${fmt(d.workCredits)} · `:'';
       const imgTxt=d.imagesLimit?`图 ${d.imagesUsed}/${d.imagesLimit}`:'图 —';
       const vidTxt=d.videosLimit?`视频 ${d.videosUsed}/${d.videosLimit}`:'视频 —';
       return `<div class="cap-card" style="animation-delay:${i*40}ms">
         <div class="cap-head"><span class="cap-title"><span class="tag ${tagCls}">DB</span> ${c.name}</span>${countBadge}</div>
-        <div class="cap-num">${imgTxt} · ${vidTxt}</div>
+        <div class="cap-num">${credTxt}${imgTxt} · ${vidTxt}</div>
       </div>`;
     }
 
@@ -2245,7 +2250,13 @@ function renderAcctCards(){
         quotaMain=fmt(q0.remaining);quotaSub=`/ ${fmt(q0.limit)} 次/日`;
         if(q0.limit>0)pct=Math.max(0,Math.min(100,(q0.limit-q0.remaining)/q0.limit*100));
       }else if(q0.unit==='generations/day'){
-        quotaMain=fmt(q0.remaining);quotaSub='次生成';
+        if(q0.detail&&q0.detail.work_credits!=null){
+          quotaMain=fmt(q0.detail.work_credits);
+          quotaSub=q0.detail.work_limit?`/ ${fmt(q0.detail.work_limit)} 额度`:'额度';
+          if(q0.detail.work_limit>0)pct=Math.max(0,Math.min(100,(q0.detail.work_limit-q0.detail.work_credits)/q0.detail.work_limit*100));
+        }else{
+          quotaMain=fmt(q0.remaining);quotaSub='次生成';
+        }
       }else if(q0.unit==='web'){
         quotaMain=q0.healthy?'可用':'失效';quotaSub='网页通道';
       }else if(q0.limit>0){
@@ -2758,6 +2769,9 @@ function closeModelEditor(){$('#modelModal').classList.remove('open')}
    键为小写模型名（去前缀），值 = {in, out, cache} */
 const MODEL_PRICE_TABLE = {
   // ── Qwen 系列 ──
+  'qwen-4-max': {in:2.00, out:6.00, cache:0.20},
+  'qwen-3.8-max': {in:2.00, out:6.00, cache:0.20},
+  'qwen-3.8-flash': {in:0.15, out:0.47, cache:0.015},
   'qwen3.8-flash': {in:0.15, out:0.47, cache:0.015},
   'qwen3.8-omni-flash': {in:0.15, out:0.47, cache:0.015},
   'qwen3.8-max': {in:2.00, out:6.00, cache:0.20},
@@ -2776,6 +2790,7 @@ const MODEL_PRICE_TABLE = {
   'flash': {in:0.15, out:0.47, cache:0.015}, // qwenwork 档位 flash
   'pro': {in:0.40, out:1.20, cache:0.04},    // qwenwork 档位 pro
   // ── GLM 系列（智谱）──
+  'glm-5.4': {in:0.80, out:3.20, cache:0.08},
   'glm-5.3-flash': {in:0.15, out:0.50, cache:0.03},
   'glm-5.3-flashx': {in:0.37, out:1.25, cache:0.07},
   'glm-5.3': {in:0.07, out:1.40, cache:0.014},
@@ -2797,6 +2812,7 @@ const MODEL_PRICE_TABLE = {
   'deepseek-chat': {in:0.27, out:1.10, cache:0.07},
   'deepseek-reasoner': {in:0.55, out:2.19, cache:0.14},
   // ── Kimi（月之暗面）──
+  'kimi-k3.1-pro-highspeed': {in:3.00, out:15.00, cache:0.30},
   'kimi-k3.1-pro': {in:2.00, out:10.00, cache:0.20},
   'kimi-k3': {in:0.16, out:20.00, cache:0.016},
   'kimi-k3-1': {in:0.16, out:20.00, cache:0.016},
@@ -2806,7 +2822,9 @@ const MODEL_PRICE_TABLE = {
   'kimi-k2': {in:0.65, out:3.41, cache:0.07},
   'space-bunny': {in:0.20, out:0.80, cache:0.02}, // Kimi 系开源模型，参考价
   // ── 阶跃 / MiniMax / MiniMax / 小米 MoE ──
+  'step-5': {in:1.00, out:2.70, cache:0.10},
   'step-5-preview': {in:1.00, out:2.70, cache:0.10},
+  'minimax-m4': {in:0.30, out:1.20, cache:0.03},
   'minimax-m3.1-flash': {in:0.15, out:0.60, cache:0.015},
   'minimax-m3': {in:0.30, out:1.20, cache:0.03},
   'minimax-m2.1': {in:0.15, out:0.60, cache:0.015},
@@ -2819,8 +2837,13 @@ const MODEL_PRICE_TABLE = {
   // ── 混元（腾讯）──
   'hy4-preview': {in:0.83, out:2.50, cache:0.08},
   'hy3': {in:0.13, out:0.53, cache:0.013},
-  // ── 豆包（字节，图片/视频按次）──
+  // ── 豆包 / 豆包工作（字节，对话/工作任务按 token，图片/视频按次）──
+  'doubao-fast': {in:0.02, out:0.06, cache:0.004},
   'doubao-chat': {in:0.02, out:0.06, cache:0.004},
+  'doubao-expert': {in:0.04, out:0.12, cache:0.008},
+  'doubao-auto': {in:0.04, out:0.12, cache:0.008},
+  'doubao-2.1-lite': {in:0.03, out:0.09, cache:0.006},
+  'doubao-2.1-pro': {in:0.40, out:1.60, cache:0.08},
   'seedream-5.0-flash': {perCall:0.04},
   'seedream-5.0-pro': {perCall:0.08},
   'seedream-4.5': {perCall:0.04},
@@ -3284,26 +3307,47 @@ async function saveKey(){
 }
 
 /* ── 登录 / 导入 ──────────────────────── */
-function openAdd(){$('#addModal').classList.add('open');$('#loginFlow').innerHTML='';$('#importStatus').textContent=''}
+const DEFAULT_IMPORT_HINT='WorkBuddy：refreshToken / auth 文件 JSON（国际版选「WorkBuddy 国际」）；Qwen：<code>邮箱:密码</code> 自动凭据认证（推荐，免提取）或完整 Cookie 标头（高稳定性，包含 token=）；Trae：refreshToken（国际版加前缀 global:）；Qoder：控制台 PAT（国际版前缀 global:）；千问办公：ory_rt_ 开头的 refresh token；豆包：右键任意请求「复制为 cURL / PowerShell」或粘贴 Cookie / sessionid。';
+function syncImportHint(forceProv){
+  const sel=$('#importProv');
+  if(sel&&forceProv)sel.value=forceProv;
+  const prov=sel?sel.value:(forceProv||'');
+  const hint=$('#importHint');
+  const ta=$('#importCred');
+  if(!hint)return;
+  if(prov==='qwen'){
+    hint.innerHTML='<b style="color:var(--purple)">Qwen 凭据接入指南</b>：<br>① 直接输入 <code>邮箱:密码</code>（chat.qwen.ai 账号密码，半角冒号分隔）：网关将自动完成会话认证并提取访问令牌；<br>② 导入完整 Cookie 标头（推荐）：开发者工具 (F12) → Network → 触发任意对话请求 → 审查 <code>chat/completions</code> → 复制 Request Headers 中的 <code>Cookie:</code> 完整字符串；<br>③ Application → Local Storage → 提取 <code>token</code> 字段值。<br>注：通义千问官方 OAuth 设备码授权已停止服务。';
+    if(ta)ta.placeholder='粘贴 邮箱:密码 或 Cookie / token...';
+  }else if(prov==='doubao'){
+    hint.innerHTML='<b style="color:var(--accent2)">豆包一键导入指南（支持任意复制格式，自动签到 +200 额度）</b>：<br>'
+      +'① 点此 <a href="https://www.doubao.com/chat/" target="_blank" style="color:var(--accent2);font-weight:600;text-decoration:underline">打开 www.doubao.com 网页版</a> 确保已登录；<br>'
+      +'② 按 <code>F12</code> 打开开发者工具 → <b>最简方式 A</b>：切到 <code>Application(应用) → Cookies → https://www.doubao.com</code>，找到 <code>sessionid</code> 双击复制它的值直接粘贴；<br>'
+      +'③ <b>最简方式 B</b>：切到 <code>Network(网络)</code> 刷新一下，<b>右键任意一条请求 → 复制(Copy) → 以 PowerShell / cURL / fetch 格式复制</b>，整段直接粘贴到下方即可（自动提取全部 Cookie 并补齐指纹）。';
+    if(ta)ta.placeholder='直接粘贴「复制为 PowerShell / cURL / fetch」整段内容，或粘贴完整 Cookie / 单个 sessionid 值...';
+  }else{
+    hint.innerHTML=DEFAULT_IMPORT_HINT;
+    if(ta)ta.placeholder='粘贴凭证...';
+  }
+}
+function openAdd(){$('#addModal').classList.add('open');$('#loginFlow').innerHTML='';$('#importStatus').textContent='';syncImportHint()}
 function presetImport(prov){
   openAdd();
-  const sel=$('#importProv');if(sel)sel.value=prov;
+  syncImportHint(prov);
   const ta=$('#importCred');
-  const hint=$('#importHint');
-  if(hint&&prov==='qwen')hint.innerHTML='<b style="color:var(--purple)">Qwen 凭据接入指南</b>：<br>① 直接输入 <code>邮箱:密码</code>（chat.qwen.ai 账号密码，半角冒号分隔）：网关将自动完成会话认证并提取访问令牌；<br>② 导入完整 Cookie 标头（推荐）：开发者工具 (F12) → Network → 触发任意对话请求 → 审查 <code>chat/completions</code> → 复制 Request Headers 中的 <code>Cookie:</code> 完整字符串；<br>③ Application → Local Storage → 提取 <code>token</code> 字段值。<br>注：通义千问官方 OAuth 设备码授权已停止服务。';
-  if(hint&&prov==='doubao')hint.innerHTML='<b style="color:var(--accent2)">豆包凭据接入指南</b>：浏览器登录 <code>www.doubao.com</code> → 按 <code>F12</code> 打开开发者工具 → <code>Network</code>（网络面板）→ 发起一次对话交互 → 审查 <code>completion</code> 请求 → 复制 <b>Request Headers</b> 中的完整 <code>Cookie:</code> 字符串。<br>Cookie 必须包含鉴权字段 <code>sessionid</code> 与客户端指纹 <code>s_v_web_id</code>。接入后支持：<code>doubao-chat</code> 文本对话、<code>seedream-5.0-flash</code> 绘图（/v1/images/generations）及 <code>seedance-2.5</code> 视频生成（火山方舟异步任务协议）。';
   if(ta)ta.focus();
 }
 function closeAdd(){$('#addModal').classList.remove('open');if(POLL_TIMER){clearInterval(POLL_TIMER);POLL_TIMER=null}}
-async function startLogin(prov){
+async function startLogin(prov,mode){
+  syncImportHint(prov);
   $('#loginFlow').innerHTML='<div class="status-line wait"><span class="spin"></span> 正在发起授权…</div>';
-  const r=await api('/api/login/start',{method:'POST',body:JSON.stringify({provider:prov,callback_base:location.origin})});
+  const r=await api('/api/login/start',{method:'POST',body:JSON.stringify({provider:prov,mode:mode||'',callback_base:location.origin})});
   if(r.error){$('#loginFlow').innerHTML=`<div class="status-line err">发起失败：${esc(r.error)}</div>`;return}
   savePending(prov,r.id);
   CUR_LOGIN={prov,id:r.id};
-  const html=`<h3 style="margin-top:8px;font-size:15px">${PROV_NAMES[prov]||prov} 授权登录</h3>
+  const title=prov==='trae'?(mode==='legacy'?'Trae（旧版独立口）':'Trae CN（豆包通行证）'):(PROV_NAMES[prov]||prov);
+  const html=`<h3 style="margin-top:8px;font-size:15px">${title} 授权登录</h3>
     <p class="hint">${prov==='qwen'?'请访问授权页面并输入设备码完成鉴权：':prov==='trae'?'访问授权链接完成登录后网关将自动接收回调凭据（需浏览器可访问面板）：':prov==='qwenwork'?'访问授权链接并通过钉钉扫码完成企业鉴权（无需回调）：':prov==='doubao'?'请使用豆包 App 扫描二维码（对话界面 → ＋ → 扫一扫），移动端确认后自动完成接入：':'请在浏览器打开授权链接完成账号鉴权：'}</p>
-    ${prov==='doubao'?`<div style="margin:6px auto 4px;width:238px"><img src="/doubao/qrlogin/img?sid=${esc(r.id)}" alt="二维码加载中…" style="width:238px;height:238px;border:1px solid var(--border);border-radius:12px;padding:8px;box-sizing:border-box;background:var(--card)" onerror="this.outerHTML='<div style=\\'color:var(--red);padding:40px 0\\'>二维码加载失败，请点下方链接在新窗口打开</div>'"></div>`:''}
+    ${prov==='doubao'?`<div style="margin:6px auto 4px;width:238px"><img id="doubaoQRImg" data-ver="0" src="/doubao/qrlogin/img?sid=${esc(r.id)}&v=0" alt="二维码准备中…" style="width:238px;height:238px;border:1px solid var(--border);border-radius:12px;padding:8px;box-sizing:border-box;background:var(--card);object-fit:contain" onerror="this.outerHTML='<div style=\\'color:var(--red);padding:40px 0\\'>二维码生成失败，请重新点击上方「豆包 / 豆包工作」卡片重试</div>'"></div>`:''}
     ${r.user_code?`<p style="margin:8px 0">设备码：<code style="font-size:18px;letter-spacing:2px">${esc(r.user_code)}</code></p>`:''}
     <div class="urlbox">${esc(r.url)}</div>
     <button class="btn" onclick="navigator.clipboard.writeText('${esc(r.url)}').then(()=>toast('已复制'))">复制链接</button>
@@ -3311,19 +3355,36 @@ async function startLogin(prov){
     <div class="status-line wait" id="loginStatus"><span class="spin"></span> 等待鉴权授权完成…（成功后自动接入并同步配额）</div>`;
   $('#loginFlow').innerHTML=html;
   if(POLL_TIMER)clearInterval(POLL_TIMER);
-  POLL_TIMER=setInterval(()=>pollLogin(prov,r.id),3000);
+  POLL_TIMER=setInterval(()=>pollLogin(prov,r.id),prov==='doubao'?2000:3000);
 }
 async function pollLogin(prov,id){
   try{
     const r=await api(`/api/login/poll?provider=${prov}&id=${encodeURIComponent(id)}`);
     const el=$('#loginStatus');
-    if(r.status==='success'){
+    if(prov==='doubao'&&r.qr_version){
+      const img=$('#doubaoQRImg');
+      if(img&&Number(img.dataset.ver||'1')<r.qr_version){
+        img.dataset.ver=String(r.qr_version);
+        img.src=`/doubao/qrlogin/img?sid=${encodeURIComponent(id)}&v=${r.qr_version}`;
+      }
+    }
+    if(r.error){
+      clearPending();
+      if(el){el.className='status-line err';el.innerHTML='<svg class="ui"><use href="#i-x"/></svg> '+esc(r.error)}
+      clearInterval(POLL_TIMER);POLL_TIMER=null;
+    }else if(r.status==='success'){
       clearPending();
       if(el){el.className='status-line ok';el.innerHTML=`<svg class="ui" ><use href="#i-check"/></svg> 接入成功：${esc(r.account?.nickname||r.account?.uid||'')}，已自动同步服务商配额`}
       clearInterval(POLL_TIMER);POLL_TIMER=null;setTimeout(()=>refreshAll(false),1000);
     }else if(r.status==='failed'){
       clearPending();
-      if(el){el.className='status-line err';el.innerHTML='<svg class="ui"><use href="#i-x"/></svg> '+esc(r.message||'失败')}
+      if(el){
+        el.className='status-line err';
+        const extra=(prov==='doubao'&&String(r.message||'').includes('2046'))
+          ?` <a class="btn sm" style="margin-left:8px" href="https://www.doubao.com/chat/" target="_blank">打开 www.doubao.com</a>`:'';
+        el.innerHTML='<svg class="ui"><use href="#i-x"/></svg> '+esc(r.message||'失败')+extra;
+      }
+      if(prov==='doubao'){syncImportHint('doubao');const ta=$('#importCred');if(ta)ta.focus()}
       clearInterval(POLL_TIMER);POLL_TIMER=null;
     }else if(el){el.className='status-line wait';el.innerHTML=`<span class="spin"></span> ${esc(r.message||'等待授权完成…')}`}
   }catch(e){}

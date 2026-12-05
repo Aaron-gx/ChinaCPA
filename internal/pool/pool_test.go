@@ -267,6 +267,20 @@ func TestResolveRouteRoundRobin(t *testing.T) {
 	if len(heads) < 2 {
 		t.Fatalf("round_robin 应产生轮转起点，实际 %v", heads)
 	}
+	// 带 sessionKey 时同一会话固定起点以保住前缀缓存
+	r0, err := p.ResolveRouteWithSession(ctx, "pub", "conv:abc")
+	if err != nil {
+		t.Fatalf("resolve with session: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		ri, err := p.ResolveRouteWithSession(ctx, "pub", "conv:abc")
+		if err != nil {
+			t.Fatalf("resolve with session: %v", err)
+		}
+		if ri.Channels[0].PID != r0.Channels[0].PID {
+			t.Fatalf("同会话 round_robin 起点漂移: %s != %s", ri.Channels[0].PID, r0.Channels[0].PID)
+		}
+	}
 }
 
 // TestResolveRoutePriority 默认优先级保持配置顺序。
@@ -392,5 +406,32 @@ func TestLiveLinks(t *testing.T) {
 	p.LiveDown("zcode", "workbuddy")
 	if got := p.Live(); len(got) != 0 {
 		t.Fatalf("过度释放应保持空，实际 %+v", got)
+	}
+}
+
+func TestAddAccountDeduplicatesLegacyDoubaoHashUID(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := &model.Account{Provider: "doubao", UID: "doubao-ecf952b1", Nickname: "仁王祭司", CreatedAt: 1700000000}
+	if err := st.SaveAccount(legacy); err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upgraded := &model.Account{Provider: "doubao", UID: "doubao-2245649145796708", Nickname: "仁王祭司", Source: "desktop"}
+	if err := p.AddAccount(upgraded); err != nil {
+		t.Fatal(err)
+	}
+	accts := p.AllAccountsBy("doubao")
+	if len(accts) != 1 || accts[0].UID != "doubao-2245649145796708" || accts[0].CreatedAt != 1700000000 {
+		t.Fatalf("expected legacy hash UID merged into canonical UID, got %+v", accts)
+	}
+	loaded, err := st.LoadAccounts()
+	if err != nil || len(loaded) != 1 || loaded[0].UID != "doubao-2245649145796708" {
+		t.Fatalf("expected old account file removed on disk, got %+v err=%v", loaded, err)
 	}
 }

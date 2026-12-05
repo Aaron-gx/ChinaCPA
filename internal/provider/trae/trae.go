@@ -38,13 +38,13 @@ const (
 	legacyClientID = "en1oxy7wnw8j9n" // 旧 refresh token 的签发客户端
 	authFrom       = "trae"
 	appID          = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
-	ideVersion     = "3.3.62"
+	ideVersion     = "3.4.28"
 	ideVersionCode = "20260811"
 	deviceBrand    = "83DG"
 	osVersion      = "Windows 11 Pro"
 	primaryScene   = "chat_v3"        // 主 scene：目录超集
 	fallbackScene  = "solo_work_lite" // 回退 scene
-	pluginVersion  = "2.3.62834"
+	pluginVersion  = "2.3.110868"
 
 	epChat          = "/api/agent/v3/llm_utils_chat"
 	epModels        = "/api/ide/v1/get_detail_param"
@@ -58,8 +58,9 @@ const (
 
 // Provider Trae 实现。
 type Provider struct {
-	http       *http.Client
-	streamHTTP *http.Client
+	http            *http.Client
+	streamHTTP      *http.Client
+	deviceRegistrar func(context.Context) (string, error)
 
 	mu       sync.Mutex
 	sessions map[string]*loginPending // trace -> 登录会话
@@ -111,11 +112,15 @@ func New() *Provider {
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: 120 * time.Second,
 	}
+	regHTTP := &http.Client{Timeout: 8 * time.Second, Transport: tr}
 	return &Provider{
 		http:       &http.Client{Timeout: 120 * time.Second, Transport: tr},
 		streamHTTP: &http.Client{Transport: tr},
-		sessions:   map[string]*loginPending{},
-		catalog:    map[string]string{},
+		deviceRegistrar: func(ctx context.Context) (string, error) {
+			return registerDesktopDevice(ctx, regHTTP)
+		},
+		sessions: map[string]*loginPending{},
+		catalog:  map[string]string{},
 	}
 }
 
@@ -160,14 +165,57 @@ func (p *Provider) soloHeaders(req *http.Request, a *model.Account, stream bool)
 	}
 }
 
+func ugDeviceIDOf(a *model.Account) string {
+	if a == nil {
+		return ""
+	}
+	if a.UgDeviceID != "" {
+		return a.UgDeviceID
+	}
+	return a.DeviceID
+}
+
+func (p *Provider) registerDevice(ctx context.Context) (string, error) {
+	if p.deviceRegistrar != nil {
+		return p.deviceRegistrar(ctx)
+	}
+	return registerDesktopDevice(ctx, nil)
+}
+
+func (p *Provider) allocDeviceID(ctx context.Context) string {
+	if did, err := p.registerDevice(ctx); err == nil && isValidRegisteredDeviceID(did) {
+		return did
+	}
+	// 离线兜底对齐 Trae CN localDeviceId 形态（aha-<32hex>）
+	return "aha-" + hex32()
+}
+
+// ensureUgDeviceID 为旧版 32 位 hex 伪设备号的已纳管账号补齐真实字节 did，
+// 同时不改动其绑定了设备公钥的 OAuth DeviceID。
+func (p *Provider) ensureUgDeviceID(ctx context.Context, a *model.Account) bool {
+	if a == nil || !isLegacyHex32(a.DeviceID) || isValidRegisteredDeviceID(a.UgDeviceID) {
+		return false
+	}
+	did, err := p.registerDevice(ctx)
+	if err != nil || !isValidRegisteredDeviceID(did) {
+		return false
+	}
+	a.UgDeviceID = did
+	return true
+}
+
 func (p *Provider) ugHeaders(req *http.Request, a *model.Account) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", clientUA())
 	req.Header.Set("Authorization", "Cloud-IDE-JWT "+a.AccessToken)
 	req.Header.Set("X-User-Region", "CN")
-	if a.DeviceID != "" {
-		req.Header.Set("X-Device-Id", a.DeviceID)
+	req.Header.Set("X-Device-Brand", deviceBrand)
+	req.Header.Set("X-Device-Type", "windows")
+	req.Header.Set("X-OS-Version", osVersion)
+	req.Header.Set("X-App-Version", ideVersion)
+	if did := ugDeviceIDOf(a); did != "" {
+		req.Header.Set("X-Device-Id", did)
 	}
 }
 
@@ -191,8 +239,15 @@ func hex16() string {
 	return hex.EncodeToString(b)
 }
 
-// buildLoginURL 构造 TRAE 授权 URL（PKCE S256 + 设备标识，参数集对齐官方 3.3.62 客户端）。
+// buildLoginURL 构造默认 TRAE CN 3.4.28 授权 URL（豆包通行证统一入口）。
 func buildLoginURL(machineID, deviceID, callbackURL, trace, verifier string) string {
+	return buildLoginURLWithMode(machineID, deviceID, callbackURL, trace, verifier, "doubao")
+}
+
+// buildLoginURLWithMode 支持两套官方登录口并存：
+// - mode="doubao"（默认）：带 doubao_passport=1&loginScope=toc，进入新版豆包通行证融合登录口；
+// - mode="legacy"：不带 doubao_passport，进入旧版独立 MarsCode/Trae 登录口（同手机号可拥有独立旧版积分池与每日 +100 签到）。
+func buildLoginURLWithMode(machineID, deviceID, callbackURL, trace, verifier, mode string) string {
 	v := url.Values{}
 	v.Set("login_version", "1")
 	v.Set("auth_from", authFrom)
@@ -208,11 +263,14 @@ func buildLoginURL(machineID, deviceID, callbackURL, trace, verifier string) str
 	v.Set("x_device_id", deviceID)
 	v.Set("x_machine_id", machineID)
 	v.Set("x_device_brand", "PC")
-	v.Set("x_device_type", "PC")
-	v.Set("x_os_version", "1.0")
-	v.Set("x_env", "")
+	v.Set("x_device_type", "windows")
+	v.Set("x_os_version", "10.0.22631")
 	v.Set("x_app_version", ideVersion)
 	v.Set("x_app_type", "stable")
+	if !strings.EqualFold(mode, "legacy") {
+		v.Set("doubao_passport", "1")
+		v.Set("loginScope", "toc")
+	}
 	if verifier != "" {
 		v.Set("code_challenge", pkceChallenge(verifier))
 		v.Set("code_challenge_method", "S256")
@@ -220,17 +278,41 @@ func buildLoginURL(machineID, deviceID, callbackURL, trace, verifier string) str
 	return consoleHost + "/authorization?" + v.Encode()
 }
 
-// StartLogin 发起 PKCE 登录：生成设备密钥对 + code_verifier，等浏览器回调。
+func normalizeCallbackBase(base string) string {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return "http://127.0.0.1:8313"
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return strings.TrimSuffix(base, "/")
+	}
+	h := u.Hostname()
+	if strings.EqualFold(h, "localhost") || h == "::1" {
+		if port := u.Port(); port != "" {
+			u.Host = "127.0.0.1:" + port
+		} else {
+			u.Host = "127.0.0.1"
+		}
+	}
+	return strings.TrimSuffix(u.String(), "/")
+}
+
+// StartLogin 发起默认（豆包通行证）PKCE 登录。
 func (p *Provider) StartLogin(ctx context.Context, callbackBase string) (*model.LoginSession, error) {
-	machineID, deviceID := hex32(), hex32()
+	return p.StartLoginWithMode(ctx, callbackBase, "doubao")
+}
+
+// StartLoginWithMode 按指定登录口（doubao / legacy）发起 PKCE 登录：
+// 先向字节设备中心注册独立真实 did + 生成设备密钥对 + code_verifier，等浏览器回调。
+func (p *Provider) StartLoginWithMode(ctx context.Context, callbackBase, mode string) (*model.LoginSession, error) {
+	machineID := hex32() + hex32()
+	deviceID := p.allocDeviceID(ctx)
 	deviceKey, _, err := generateDeviceKey()
 	if err != nil {
 		return nil, fmt.Errorf("生成设备密钥失败: %w", err)
 	}
-	if callbackBase == "" {
-		callbackBase = "http://127.0.0.1:8313"
-	}
-	callbackURL := strings.TrimSuffix(callbackBase, "/") + "/authorize"
+	callbackURL := normalizeCallbackBase(callbackBase) + "/authorize"
 	trace := hex16()
 	verifier := ""
 	if v, _, err := pkcePair(); err == nil {
@@ -239,7 +321,7 @@ func (p *Provider) StartLogin(ctx context.Context, callbackBase string) (*model.
 	s := &model.LoginSession{
 		Provider:    p.ID(),
 		ID:          trace,
-		URL:         buildLoginURL(machineID, deviceID, callbackURL, trace, verifier),
+		URL:         buildLoginURLWithMode(machineID, deviceID, callbackURL, trace, verifier, mode),
 		CallbackURL: callbackURL,
 		State:       trace,
 	}
@@ -321,14 +403,17 @@ func parseCallback(rawURL string) (callbackInfo, error) {
 			}
 		}
 		var nested struct {
-			UserID     string `json:"UserID"`
-			ScreenName string `json:"ScreenName"`
-			UID        string `json:"uid"`
-			Nickname   string `json:"nickname"`
-			TenantID   string `json:"TenantID"`
+			UserID        string `json:"UserID"`
+			ScreenName    string `json:"ScreenName"`
+			UID           string `json:"uid"`
+			Nickname      string `json:"nickname"`
+			TenantID      string `json:"TenantID"`
+			UIDFusionInfo struct {
+				OldUID string `json:"OldUID"`
+			} `json:"UIDFusionInfo"`
 		}
 		if json.Unmarshal([]byte(ui), &nested) == nil {
-			info.UID = firstNonEmpty(nested.UserID, nested.UID)
+			info.UID = firstNonEmpty(nested.UIDFusionInfo.OldUID, nested.UserID, nested.UID)
 			info.Nickname = firstNonEmpty(nested.ScreenName, nested.Nickname)
 			_ = nested.TenantID
 		}
@@ -435,10 +520,13 @@ func (p *Provider) finishCallback(pend *loginPending, info callbackInfo) (*model
 		a.MachineID, a.DeviceID, a.DevicePrivateKey = pend.machine, pend.device, pend.deviceKey
 	}
 	if a.MachineID == "" {
-		a.MachineID, a.DeviceID = hex32(), hex32()
+		a.MachineID = hex32() + hex32()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
+	if a.DeviceID == "" {
+		a.DeviceID = p.allocDeviceID(ctx)
+	}
 	switch {
 	case info.AuthCode != "":
 		a.RefreshClientID = clientID
@@ -457,9 +545,16 @@ func (p *Provider) finishCallback(pend *loginPending, info callbackInfo) (*model
 		a.AccessToken = info.AccessToken
 		a.ExpiresAt = info.ExpiresAt
 	}
-	if a.UID == "" {
+	// 对齐 Trae CN convertCredentialToUserInfo：兑换令牌后优先调用 GetUserInfo（含 GetUIDFusionInfo）
+	// 获取豆包融合后的真实 UID 与昵称（如「仁王祭司」），失败时回退回调携带的 userInfo。
+	if a.AccessToken != "" {
 		if uid, nick, _, err := p.getUserInfo(ctx, a); err == nil {
-			a.UID, a.Nickname = uid, nick
+			if uid != "" {
+				a.UID = uid
+			}
+			if nick != "" {
+				a.Nickname = nick
+			}
 		}
 	}
 	if a.UID == "" {
@@ -484,8 +579,7 @@ func (p *Provider) failPending(pend *loginPending, msg string) {
 	p.mu.Unlock()
 }
 
-// exchangeAuthCode PKCE 授权码兑换（DeviceInfo + DevicePublicKey）。
-func (p *Provider) exchangeAuthCode(ctx context.Context, a *model.Account, authCode, verifier string) (bool, error) {
+func buildDeviceInfo(a *model.Account) map[string]any {
 	deviceInfo := map[string]any{
 		"DeviceID":      a.DeviceID,
 		"MachineID":     a.MachineID,
@@ -500,20 +594,42 @@ func (p *Provider) exchangeAuthCode(ctx context.Context, a *model.Account, authC
 	if pub := devicePublicKeyPEM(a.DevicePrivateKey); pub != "" {
 		deviceInfo["DevicePublicKey"] = pub
 	}
+	return deviceInfo
+}
+
+func oauthCandidateHosts(a *model.Account, primary string) []string {
+	hosts := []string{primary}
+	add := func(h string) {
+		h = strings.TrimRight(strings.TrimSpace(h), "/")
+		if h == "" {
+			return
+		}
+		for _, ex := range hosts {
+			if ex == h {
+				return
+			}
+		}
+		hosts = append(hosts, h)
+	}
+	if a != nil {
+		add(a.AuthHost)
+	}
+	add(ugHost)
+	add(oauthHost)
+	return hosts
+}
+
+// exchangeAuthCode PKCE 授权码兑换（DeviceInfo + DevicePublicKey）。
+func (p *Provider) exchangeAuthCode(ctx context.Context, a *model.Account, authCode, verifier string) (bool, error) {
 	body, _ := json.Marshal(map[string]any{
 		"ClientID":     clientID,
 		"AuthCode":     authCode,
 		"CodeVerifier": verifier,
 		"IDEVersion":   ideVersion,
-		"DeviceInfo":   deviceInfo,
+		"DeviceInfo":   buildDeviceInfo(a),
 	})
-	// 主 host：api.trae.cn；回调带 host 时作为回退
-	hosts := []string{ugHost}
-	if a.AuthHost != "" && a.AuthHost != ugHost {
-		hosts = append(hosts, a.AuthHost)
-	}
 	var lastErr error
-	for _, host := range hosts {
+	for _, host := range oauthCandidateHosts(a, ugHost) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, host+epExchangeCode, bytes.NewReader(body))
 		if err != nil {
 			return false, err
@@ -531,21 +647,64 @@ func (p *Provider) exchangeAuthCode(ctx context.Context, a *model.Account, authC
 	return false, lastErr
 }
 
-// refreshTokenExchange legacy/常规 refresh token 交换（ExchangeToken）。
+// refreshTokenExchange 刷新访问令牌：
+// - v3 PKCE 账号（ono9krqynydwx5 + DevicePrivateKey）：调用 POST /trae/api/v3/oauth/ExchangeToken，
+//   携带 DeviceInfo 与 EC P-256 DeviceProof 签名（对齐 Trae CN 3.4.28 exchangeTokenByRefreshToken）；
+// - 旧版 refresh token（en1oxy7wnw8j9n）：回退 /cloudide/api/v3/trae/oauth/ExchangeToken。
 func (p *Provider) refreshTokenExchange(ctx context.Context, a *model.Account, force bool) (bool, error) {
+	ugChanged := p.ensureUgDeviceID(ctx, a)
 	if strings.TrimSpace(a.RefreshToken) == "" {
-		return false, nil
+		return ugChanged, nil
 	}
 	if !force && a.ExpiresAt > 0 && time.Now().Add(10*time.Minute).Unix() < a.ExpiresAt && a.AccessToken != "" {
-		return false, nil
-	}
-	host := oauthHost
-	if a.AuthHost != "" {
-		host = a.AuthHost
+		return ugChanged, nil
 	}
 	cid := a.RefreshClientID
 	if cid == "" {
-		cid = legacyClientID
+		if a.DevicePrivateKey != "" {
+			cid = clientID
+		} else {
+			cid = legacyClientID
+		}
+	}
+	if cid == clientID && a.DevicePrivateKey != "" {
+		proof, err := signDeviceProof(http.MethodPost, epExchangeCode, cid, a.RefreshToken, a.DevicePrivateKey)
+		if err != nil {
+			return ugChanged, fmt.Errorf("生成设备签名失败: %w", err)
+		}
+		body, _ := json.Marshal(map[string]any{
+			"ClientID":     cid,
+			"ClientSecret": "",
+			"RefreshToken": a.RefreshToken,
+			"DeviceInfo":   buildDeviceInfo(a),
+			"DeviceProof":  proof,
+			"IDEVersion":   ideVersion,
+		})
+		var lastErr error
+		for _, host := range oauthCandidateHosts(a, ugHost) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, host+epExchangeCode, bytes.NewReader(body))
+			if err != nil {
+				return ugChanged, err
+			}
+			oauthHeaders(req)
+			if a.AccessToken != "" {
+				req.Header.Set("x-cloudide-token", a.AccessToken)
+			}
+			data, err := p.doJSON(req)
+			if err == nil {
+				if err := applyExchangeResult(a, data); err != nil {
+					return ugChanged, err
+				}
+				return true, nil
+			}
+			lastErr = err
+		}
+		return ugChanged, lastErr
+	}
+
+	host := oauthHost
+	if a.AuthHost != "" {
+		host = a.AuthHost
 	}
 	body, _ := json.Marshal(map[string]any{
 		"ClientID":     cid,
@@ -555,15 +714,15 @@ func (p *Provider) refreshTokenExchange(ctx context.Context, a *model.Account, f
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, host+epExchange, bytes.NewReader(body))
 	if err != nil {
-		return false, err
+		return ugChanged, err
 	}
 	oauthHeaders(req)
 	data, err := p.doJSON(req)
 	if err != nil {
-		return false, err
+		return ugChanged, err
 	}
 	if err := applyExchangeResult(a, data); err != nil {
-		return false, err
+		return ugChanged, err
 	}
 	return true, nil
 }
@@ -630,12 +789,20 @@ func (p *Provider) ImportCredential(ctx context.Context, raw string) (*model.Acc
 			}
 			return ""
 		}
-		a.AccessToken = str("access_token", "accessToken", "Token")
+		a.AccessToken = str("access_token", "accessToken", "Token", "token")
 		a.RefreshToken = str("refresh_token", "refreshToken", "RefreshToken")
-		a.UID = str("uid", "userId", "UserId")
-		a.Nickname = str("nickname", "nickName")
-		a.MachineID = str("machine_id", "machineId")
-		a.DeviceID = str("device_id", "deviceId")
+		a.UID = str("uid", "userId", "UserID", "UserId")
+		a.Nickname = str("nickname", "nickName", "ScreenName", "NickName")
+		a.MachineID = str("machine_id", "machineId", "MachineID")
+		a.DeviceID = str("device_id", "deviceId", "DeviceID")
+		a.UgDeviceID = str("ug_device_id", "ugDeviceId")
+		a.DevicePrivateKey = str("device_private_key", "devicePrivateKey", "privateKeyPEM")
+		a.AuthHost = str("auth_host", "authHost", "host")
+		if cid := str("refresh_client_id", "refreshClientId", "clientId", "ClientID"); cid != "" {
+			a.RefreshClientID = cid
+		} else if a.DevicePrivateKey != "" {
+			a.RefreshClientID = clientID
+		}
 		if r := str("region", "realm"); r != "" {
 			region = r
 		}
@@ -652,14 +819,22 @@ func (p *Provider) ImportCredential(ctx context.Context, raw string) (*model.Acc
 		return nil, fmt.Errorf("凭证中未找到 refreshToken")
 	}
 	if a.MachineID == "" {
-		a.MachineID, a.DeviceID = hex32(), hex32()
+		a.MachineID = hex32() + hex32()
+	}
+	if a.DeviceID == "" {
+		a.DeviceID = p.allocDeviceID(ctx)
 	}
 	if _, err := p.refreshTokenExchange(ctx, a, a.AccessToken == ""); err != nil && a.AccessToken == "" {
 		return nil, err
 	}
-	if a.UID == "" {
+	if a.AccessToken != "" && (a.UID == "" || a.Nickname == "") {
 		if uid, nick, _, err := p.getUserInfo(ctx, a); err == nil {
-			a.UID, a.Nickname = uid, nick
+			if a.UID == "" && uid != "" {
+				a.UID = uid
+			}
+			if a.Nickname == "" && nick != "" {
+				a.Nickname = nick
+			}
 		}
 	}
 	if a.UID == "" {
@@ -674,33 +849,51 @@ func (p *Provider) RefreshToken(ctx context.Context, a *model.Account) (bool, er
 }
 
 func (p *Provider) getUserInfo(ctx context.Context, a *model.Account) (uid, nickname, enterpriseID string, err error) {
-	host := oauthHost
-	if a.AuthHost != "" {
-		host = a.AuthHost
+	body, _ := json.Marshal(map[string]any{
+		"ReqSource":        "IDE",
+		"IDEVersion":       ideVersion,
+		"GetUIDFusionInfo": true,
+	})
+	var data json.RawMessage
+	var lastErr error
+	for _, host := range oauthCandidateHosts(a, ugHost) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, host+epUserInfo, bytes.NewReader(body))
+		if reqErr != nil {
+			return "", "", "", reqErr
+		}
+		oauthHeaders(req)
+		req.Header.Set("X-Cloudide-Token", a.AccessToken)
+		data, lastErr = p.doJSON(req)
+		if lastErr == nil {
+			break
+		}
 	}
-	body, _ := json.Marshal(map[string]any{"ReqSource": "IDE", "IDEVersion": ideVersion})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, host+epUserInfo, bytes.NewReader(body))
-	if err != nil {
-		return "", "", "", err
+	if lastErr != nil {
+		return "", "", "", lastErr
 	}
-	oauthHeaders(req)
-	req.Header.Set("X-Cloudide-Token", a.AccessToken)
-	data, err := p.doJSON(req)
-	if err != nil {
-		return "", "", "", err
+	var raw struct {
+		Result map[string]any `json:"Result"`
 	}
-	var resp struct {
-		Result struct {
-			UserId    string `json:"UserId"`
-			UserIdStr string `json:"userId"`
-			NickName  string `json:"NickName"`
-			EntID     string `json:"EnterpriseId"`
-		} `json:"Result"`
-	}
-	if err := json.Unmarshal(data, &resp); err != nil {
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return "", "", "", fmt.Errorf("userinfo 解析失败: %w", err)
 	}
-	return pick(resp.Result.UserId, resp.Result.UserIdStr), resp.Result.NickName, resp.Result.EntID, nil
+	str := func(m map[string]any, keys ...string) string {
+		for _, k := range keys {
+			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+	res := raw.Result
+	var oldUID string
+	if fusion, ok := res["UIDFusionInfo"].(map[string]any); ok {
+		oldUID = str(fusion, "OldUID", "oldUid")
+	}
+	uid = firstNonEmpty(oldUID, str(res, "UserID", "UserId", "userId", "uid"))
+	nickname = str(res, "ScreenName", "NickName", "nickName", "nickname")
+	enterpriseID = str(res, "EnterpriseId", "TenantID", "enterpriseId")
+	return uid, nickname, enterpriseID, nil
 }
 
 // ── 额度查询 ─────────────────────────────────────────────
@@ -733,14 +926,15 @@ func sumPacks(list []entPack) (remain, limit, used int64, packs int) {
 	return
 }
 
-// Quota 额度：以权益包（user_entitlement_pack_list）为唯一权威口径。
-// 权益包已包含签到奖励池（实测：签到 100 + 每月登录赠送 500 + 新用户福利 2000
-// = 3 个包合计 2600，与网页「总可用积分」一致），因此不可再叠加 checkin_credits
-// 的免费池，否则双算。
-// 仅当没有任何数值型权益包（老版免费号 quota 只有功能开关、无数值）时，
-// 才回落签到池余额；仍为空再用对话流 notify_usage 上报值兜底。
+// Quota 额度：对齐 Trae CN 3.4.28 _fetchEntitlementUsageRaw + Kit() 统一口径。
+// 请求携带 {"require_usage":true,"req_source":1}：
+// 1. 优先读取新版豆包融合积分池 total_balance / balance_summary（与客户端右上角 ✨ 积分数值完全一致）；
+// 2. 次选服务端 usage_summary（旧版账号）；
+// 3. 回落累加 user_entitlement_pack_list；
+// 4. 全部为空时再用签到池 / 对话流 notify_usage 兜底。
 func (p *Provider) Quota(ctx context.Context, a *model.Account) (*model.QuotaInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ugHost+epEntUsage, bytes.NewReader([]byte("{}")))
+	p.ensureUgDeviceID(ctx, a)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ugHost+epEntUsage, bytes.NewReader([]byte(`{"require_usage":true,"req_source":1}`)))
 	if err != nil {
 		return nil, err
 	}
@@ -750,8 +944,12 @@ func (p *Provider) Quota(ctx context.Context, a *model.Account) (*model.QuotaInf
 		return nil, err
 	}
 	var resp struct {
-		// usage_summary 为服务端权威汇总（与网页「总可用积分」一致），优先使用。
-		// 上游金额是小数（如 2501.23），用 json.Number 兼容整数/浮点。
+		TotalBalance     *json.Number `json:"total_balance"`
+		IsCreditsBilling bool         `json:"is_credits_billing"`
+		BalanceSummary   []struct {
+			Source       int         `json:"source"` // 1=Trae, 2=Doubao
+			TotalBalance json.Number `json:"total_balance"`
+		} `json:"balance_summary"`
 		UsageSummary struct {
 			TotalAmount    json.Number `json:"total_amount"`
 			ConsumedAmount json.Number `json:"consumed_amount"`
@@ -761,19 +959,51 @@ func (p *Provider) Quota(ctx context.Context, a *model.Account) (*model.QuotaInf
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return nil, fmt.Errorf("额度解析失败: %w", err)
 	}
-	// 优先用 usage_summary；缺失/非正时才回落到手工累加各包
+
 	remain, limit, used, packs := sumPacks(resp.UserEntitlementPackList)
 	source := "entitlement_packs"
-	if total, terr := resp.UsageSummary.TotalAmount.Float64(); terr == nil && total > 0 {
+	detail := map[string]any{"packs": packs}
+
+	hasBalanceSummary := resp.TotalBalance != nil || len(resp.BalanceSummary) > 0
+	if hasBalanceSummary {
+		var totalBal float64
+		if resp.TotalBalance != nil {
+			if v, berr := resp.TotalBalance.Float64(); berr == nil {
+				totalBal = v
+			}
+		} else {
+			for _, b := range resp.BalanceSummary {
+				if v, berr := b.TotalBalance.Float64(); berr == nil {
+					totalBal += v
+				}
+			}
+		}
+		for _, b := range resp.BalanceSummary {
+			if v, berr := b.TotalBalance.Float64(); berr == nil {
+				switch b.Source {
+				case 1:
+					detail["trae_balance"] = v
+				case 2:
+					detail["doubao_balance"] = v
+				}
+			}
+		}
+		remain = int64(totalBal)
+		if limit < remain+used {
+			limit = remain + used
+		}
+		detail["is_credits_billing"] = resp.IsCreditsBilling
+		source = "balance_summary"
+	} else if total, terr := resp.UsageSummary.TotalAmount.Float64(); terr == nil && total > 0 {
 		consumed, _ := resp.UsageSummary.ConsumedAmount.Float64()
 		limit = int64(total)
 		used = int64(consumed)
 		remain = limit - used
 		source = "usage_summary"
 	}
-	// 权益包已含签到奖励池：有额度时以包为准，不再叠加免费池（避免双算）
+
 	free, checkedIn := int64(0), (*bool)(nil)
-	if limit == 0 {
+	if limit == 0 && !hasBalanceSummary {
 		// 无任何额度（老版免费号，权益包仅功能开关）：回落签到池
 		free, checkedIn = p.freeCredits(ctx, a)
 		if free == 0 {
@@ -785,19 +1015,21 @@ func (p *Provider) Quota(ctx context.Context, a *model.Account) (*model.QuotaInf
 		limit += free
 		source = "checkin_pool"
 	}
-	detail := map[string]any{"packs": packs, "free_credits": free, "source": source}
+	detail["free_credits"] = free
+	detail["source"] = source
 	if checkedIn != nil {
 		detail["checked_in"] = *checkedIn
 	}
 	return &model.QuotaInfo{
-		Provider:  p.ID(),
-		UID:       a.UID,
-		Used:      float64(used),
-		Limit:     float64(limit),
-		Remaining: float64(remain),
-		Unit:      "ide_credits",
-		Healthy:   remain > 0,
-		Detail:    detail,
+		Provider:   p.ID(),
+		UID:        a.UID,
+		Used:       float64(used),
+		Limit:      float64(limit),
+		Remaining:  float64(remain),
+		IdeCredits: float64(remain),
+		Unit:       "ide_credits",
+		Healthy:    remain > 0,
+		Detail:     detail,
 	}, nil
 }
 
@@ -808,7 +1040,7 @@ func (p *Provider) freeCredits(ctx context.Context, a *model.Account) (int64, *b
 		return 0, nil
 	}
 	checked := status.signed()
-	return status.Credits + status.ExtraCredits, &checked
+	return max(0, status.Credits), &checked
 }
 
 // ReportIdeCredits 对话流 notify_usage 实时上报（SOLO 通道真实余额）。

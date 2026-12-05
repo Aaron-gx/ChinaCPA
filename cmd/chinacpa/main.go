@@ -57,6 +57,7 @@ func main() {
 	qdi := qoder.New("intl")
 	qww := qwenwork.New()
 	db := doubao.New(cfg.Doubao.ImageDailyLimit, cfg.Doubao.VideoDailyLimit)
+	db.DataDir = cfg.DataDir
 
 	// pool
 	provs := []provider.Provider{wb, wbi, qw, tr, qd, qdi, qww, db}

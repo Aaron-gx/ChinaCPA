@@ -590,7 +590,16 @@ func (p *Panel) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string][]mv{}
 	for _, pr := range p.pool.Providers() {
+		if force {
+			if inv, ok := pr.(interface{ InvalidateCatalog() }); ok {
+				inv.InvalidateCatalog()
+			}
+		}
 		ms, err := p.pool.RefreshModels(r.Context(), pr.ID(), force)
+		if err != nil && pr.ID() == "doubao" {
+			// 未接入实例前亦展示豆包 / 豆包工作完整模型与实时倍率目录，方便直接浏览与预配路由渠道
+			ms, err = pr.Models(r.Context(), nil)
+		}
 		if err != nil {
 			out[pr.ID()] = []mv{}
 			continue
@@ -652,6 +661,7 @@ func (p *Panel) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Provider     string `json:"provider"`
 		CallbackBase string `json:"callback_base"`
+		Mode         string `json:"mode"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	pr, ok := p.pool.Provider(body.Provider)
@@ -659,7 +669,22 @@ func (p *Panel) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "未知平台: " + body.Provider})
 		return
 	}
-	s, err := pr.StartLogin(r.Context(), p.deriveCallbackBase(r, body.CallbackBase))
+	cbBase := p.deriveCallbackBase(r, body.CallbackBase)
+	var (
+		s   *model.LoginSession
+		err error
+	)
+	if body.Mode != "" {
+		if mp, ok := pr.(interface {
+			StartLoginWithMode(context.Context, string, string) (*model.LoginSession, error)
+		}); ok {
+			s, err = mp.StartLoginWithMode(r.Context(), cbBase, body.Mode)
+		} else {
+			s, err = pr.StartLogin(r.Context(), cbBase)
+		}
+	} else {
+		s, err = pr.StartLogin(r.Context(), cbBase)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -669,9 +694,52 @@ func (p *Panel) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 	p.purgeTicketsLocked()
 	p.tokens[s.ID] = t
 	p.mu.Unlock()
+	if body.Provider == "doubao" {
+		// 后台同步跟进扫码状态：即便浏览器标签页切后台降频或弹窗关闭，手机一点确认即可秒级纳管并签到
+		go p.awaitDoubaoLogin(t)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": s.ID, "url": s.URL, "user_code": s.UserCode, "provider": s.Provider,
 	})
+}
+
+func (p *Panel) finalizeLoginTicket(t *loginTicket, res *model.PollResult) *model.PollResult {
+	if res == nil || res.Status == model.LoginPending {
+		return res
+	}
+	p.mu.Lock()
+	if t.done {
+		existing := t.result
+		p.mu.Unlock()
+		return existing
+	}
+	t.done = true
+	t.result = res
+	p.mu.Unlock()
+
+	if res.Status == model.LoginDone && res.Account != nil {
+		if err := p.pool.AddAccount(res.Account); err != nil {
+			fail := &model.PollResult{Status: model.LoginFailed, Message: "账号保存失败: " + err.Error()}
+			p.mu.Lock()
+			t.result = fail
+			p.mu.Unlock()
+			return fail
+		}
+		go func(acct *model.Account) {
+			if pr, ok := p.pool.Provider(acct.Provider); ok {
+				qctx, qcancel := context.WithTimeout(context.Background(), 20*time.Second)
+				if q, qerr := pr.Quota(qctx, acct); qerr == nil && q != nil {
+					p.st.SetQuota(q)
+					p.Broadcast("quota")
+				}
+				qcancel()
+			}
+			p.sched.CheckinAccount(acct)
+			p.Broadcast("quota")
+		}(res.Account)
+		log.Printf("PANEL: 新账号纳管 %s %s (%s)", res.Account.Provider, res.Account.Nickname, res.Account.UID)
+	}
+	return res
 }
 
 func (p *Panel) handleLoginPoll(w http.ResponseWriter, r *http.Request) {
@@ -680,34 +748,26 @@ func (p *Panel) handleLoginPoll(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	p.purgeTicketsLocked()
 	t, ok := p.tokens[id]
+	if ok && t.done {
+		doneRes := t.result
+		p.mu.Unlock()
+		writeJSON(w, http.StatusOK, doneRes)
+		return
+	}
 	p.mu.Unlock()
 	if !ok || t.provider != provID {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "登录会话不存在或已过期"})
 		return
 	}
-	if t.done {
-		writeJSON(w, http.StatusOK, t.result)
-		return
-	}
 	pr, _ := p.pool.Provider(provID)
-	res, err := pr.PollLogin(r.Context(), t.session)
+	pollCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	res, err := pr.PollLogin(pollCtx, t.session)
+	cancel()
 	if err != nil {
 		writeJSON(w, http.StatusOK, &model.PollResult{Status: model.LoginFailed, Message: err.Error()})
 		return
 	}
-	if res.Status == model.LoginDone && res.Account != nil {
-		if err := p.pool.AddAccount(res.Account); err != nil {
-			writeJSON(w, http.StatusOK, &model.PollResult{Status: model.LoginFailed, Message: "账号保存失败: " + err.Error()})
-			return
-		}
-		// 登录即签到 + 刷额度
-		go func() {
-			p.sched.CheckinAccount(res.Account)
-		}()
-		log.Printf("PANEL: 新账号纳管 %s %s", res.Account.Provider, res.Account.Nickname)
-	}
-	t.done = res.Status != model.LoginPending
-	t.result = res
+	res = p.finalizeLoginTicket(t, res)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -718,7 +778,8 @@ func (p *Panel) handleTraeCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "trae provider unavailable", http.StatusInternalServerError)
 		return
 	}
-	res, err := tp.HandleCallback(r.URL.Query())
+	q := r.URL.Query()
+	res, err := tp.HandleCallback(q)
 	if err != nil {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusBadRequest)
@@ -728,15 +789,11 @@ func (p *Panel) handleTraeCallback(w http.ResponseWriter, r *http.Request) {
 	doneNow := res.Account != nil
 	if doneNow {
 		if err := p.pool.AddAccount(res.Account); err == nil {
-			go func() {
-				p.sched.CheckinAccount(res.Account)
-			}()
-			log.Printf("PANEL: Trae 回调纳管 %s", res.Account.UID)
+			go func(acct *model.Account) {
+				p.sched.CheckinAccount(acct)
+			}(res.Account)
+			log.Printf("PANEL: Trae 回调纳管 %s (%s)", res.Account.Nickname, res.Account.UID)
 		}
-	}
-	// 同步完成（票据丢失的兜底路径）：票据直接标记完成，轮询立刻成功，不再二次 AddAccount。
-	// 异步路径（res 仍是 pending）：票据保持轮询，后台令牌交换完成后轮询自然拿到结果。
-	if doneNow {
 		p.mu.Lock()
 		for _, tk := range p.tokens {
 			if tk.provider == "trae" && !tk.done {
@@ -744,6 +801,31 @@ func (p *Panel) handleTraeCallback(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		p.mu.Unlock()
+	} else {
+		// 异步兑换路径：即使前端弹窗被关闭或未轮询，后台也主动跟进完成落盘 + 自动签到
+		trace := q.Get("loginTraceID")
+		if trace == "" {
+			trace = q.Get("login_trace_id")
+		}
+		p.mu.Lock()
+		var target *loginTicket
+		if trace != "" {
+			if tk, ok := p.tokens[trace]; ok && tk.provider == "trae" && !tk.done {
+				target = tk
+			}
+		}
+		if target == nil {
+			for _, tk := range p.tokens {
+				if tk.provider == "trae" && !tk.done {
+					target = tk
+					break
+				}
+			}
+		}
+		p.mu.Unlock()
+		if target != nil {
+			go p.awaitAsyncLogin(target)
+		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	title, sub := "✅ Trae 登录成功，账号已纳管", "正在返回面板…（本页 4 秒后自动跳转）"
@@ -756,6 +838,62 @@ func (p *Panel) handleTraeCallback(w http.ResponseWriter, r *http.Request) {
 		`<h3>`+title+`</h3><p>`+sub+`</p><p><a href="/">立即返回面板</a></p>`+
 		`<script>try{if(window.opener&&window.opener!==window&&`+fmt.Sprintf("%t", doneNow)+`){window.opener.postMessage({type:'ccpa:login-done'},location.origin)}}catch(e){}</script>`+
 		`</body></html>`)
+}
+
+func (p *Panel) awaitAsyncLogin(t *loginTicket) {
+	pr, ok := p.pool.Provider(t.provider)
+	if !ok {
+		return
+	}
+	deadline := time.Now().Add(95 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		done := t.done
+		p.mu.Unlock()
+		if done {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		res, err := pr.PollLogin(ctx, t.session)
+		cancel()
+		if err != nil {
+			p.finalizeLoginTicket(t, &model.PollResult{Status: model.LoginFailed, Message: err.Error()})
+			return
+		}
+		if res != nil && res.Status != model.LoginPending {
+			p.finalizeLoginTicket(t, res)
+			return
+		}
+		time.Sleep(350 * time.Millisecond)
+	}
+}
+
+func (p *Panel) awaitDoubaoLogin(t *loginTicket) {
+	pr, ok := p.pool.Provider("doubao")
+	if !ok {
+		return
+	}
+	deadline := time.Now().Add(5*time.Minute + 10*time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		done := t.done
+		p.mu.Unlock()
+		if done {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		res, err := pr.PollLogin(ctx, t.session)
+		cancel()
+		if err != nil {
+			p.finalizeLoginTicket(t, &model.PollResult{Status: model.LoginFailed, Message: err.Error()})
+			return
+		}
+		if res != nil && res.Status != model.LoginPending {
+			p.finalizeLoginTicket(t, res)
+			return
+		}
+		time.Sleep(1800 * time.Millisecond)
+	}
 }
 
 func (p *Panel) traeProvider() traeProviderIface {
@@ -822,21 +960,19 @@ func (p *Panel) handleDoubaoQRStatus(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	res, _ := qi.PollLogin(ctx, &model.LoginSession{Provider: "doubao", ID: sid})
 	cancel()
-	state, msg := qi.QRLoginStatus(sid)
+	state, msg, qrVer := qi.QRLoginStatusVersion(sid)
 	if state == "confirmed" && res != nil && res.Status == model.LoginDone && res.Account != nil {
 		p.mu.Lock()
 		tk, ok := p.tokens[sid]
 		if ok && !tk.done && tk.provider == "doubao" {
-			if err := p.pool.AddAccount(res.Account); err == nil {
-				go p.sched.CheckinAccount(res.Account)
-				tk.done, tk.result = true, res
-				log.Printf("PANEL: 豆包扫码纳管 %s", res.Account.UID)
-			}
+			p.mu.Unlock()
+			p.finalizeLoginTicket(tk, res)
+		} else {
+			p.mu.Unlock()
 		}
-		p.mu.Unlock()
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"status": state, "message": msg})
+	writeJSON(w, http.StatusOK, map[string]any{"status": state, "message": msg, "qr_version": qrVer})
 }
 
 func (p *Panel) doubaoQRIface() doubaoQRIface {
@@ -856,6 +992,7 @@ type doubaoQRIface interface {
 	PollLogin(ctx context.Context, s *model.LoginSession) (*model.PollResult, error)
 	QRLoginImage(sid string) ([]byte, string, bool)
 	QRLoginStatus(sid string) (string, string)
+	QRLoginStatusVersion(sid string) (string, string, int)
 }
 
 // sanitizeSID 会话 ID 白名单（防注入：仅字母数字与连字符）。
@@ -891,11 +1028,16 @@ h3{margin:0 0 6px;font-size:17px}
 <p class="tip">手机确认后自动纳管账号，本页可关闭</p>
 </div>
 <script>
-var sid="__SID__";
+var sid="__SID__",curVer=1;
 function setSt(t,c){var e=document.getElementById('st');e.textContent=t;if(c)e.className='st '+c;}
 function tick(){
   fetch('/doubao/qrlogin/status?sid='+encodeURIComponent(sid),{cache:'no-store'})
    .then(function(r){return r.json()}).then(function(j){
+     if(j.qr_version&&j.qr_version>curVer){
+       curVer=j.qr_version;
+       var q=document.getElementById('qr');
+       if(q)q.src='/doubao/qrlogin/img?sid='+encodeURIComponent(sid)+'&v='+curVer;
+     }
      if(j.status==='confirmed'){
        setSt('✅ 登录成功，账号已自动纳管，本页可以关闭','ok');
        try{if(window.opener&&window.opener!==window)window.opener.postMessage({type:'ccpa:login-done'},location.origin)}catch(e){}

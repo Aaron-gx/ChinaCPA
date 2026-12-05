@@ -19,8 +19,9 @@ type Account struct {
 	DeviceToken  string `json:"device_token,omitempty"`
 
 	// Trae 专属
-	MachineID string `json:"machine_id,omitempty"`
-	DeviceID  string `json:"device_id,omitempty"`
+	MachineID  string `json:"machine_id,omitempty"`
+	DeviceID   string `json:"device_id,omitempty"`
+	UgDeviceID string `json:"ug_device_id,omitempty"` // 字节桌面端注册数值 did（旧 32 位 hex 账号兼容签到用）
 
 	// Qwen 专属（OAuth resource_url，如 portal.qwen.ai）
 	ResourceURL string `json:"resource_url,omitempty"`
@@ -122,7 +123,8 @@ const (
 
 // PollResult 登录轮询结果。
 type PollResult struct {
-	Status  string   `json:"status"`
-	Message string   `json:"message,omitempty"`
-	Account *Account `json:"account,omitempty"`
+	Status    string   `json:"status"`
+	Message   string   `json:"message,omitempty"`
+	Account   *Account `json:"account,omitempty"`
+	QRVersion int      `json:"qr_version,omitempty"` // 二维码刷新代数（上游短期过期自动续期时递增）
 }

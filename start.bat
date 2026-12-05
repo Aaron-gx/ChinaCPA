@@ -8,13 +8,24 @@ if not errorlevel 1 (
   pause
   exit /b 1
 )
-echo [ChinaCPA] 构建中...
-go build -o chinacpa.exe ./cmd/chinacpa
+where go >NUL 2>NUL
 if errorlevel 1 (
-  echo [ChinaCPA] 构建失败！未启动新版，请检查上方编译错误。
+  if exist "D:\tools\go\bin\go.exe" set "PATH=D:\tools\go\bin;%PATH%"
+)
+where go >NUL 2>NUL
+if not errorlevel 1 (
+  echo [ChinaCPA] 构建中...
+  go build -o chinacpa.exe ./cmd/chinacpa
+  if errorlevel 1 (
+    echo [ChinaCPA] 构建失败！未启动新版，请检查上方编译错误。
+    pause
+    exit /b 1
+  )
+) else if not exist chinacpa.exe (
+  echo [ChinaCPA] 未找到 Go 编译器且当前目录无 chinacpa.exe。
   pause
   exit /b 1
 )
-echo [ChinaCPA] 启动中... 面板 http://127.0.0.1:8313/
+echo [ChinaCPA] 启动中...（监听端口见下方日志或 config.json）
 chinacpa.exe -config config.json
 pause

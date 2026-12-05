@@ -216,8 +216,9 @@ func (p *Provider) billingHeaders(req *http.Request, a *model.Account) {
 	}
 }
 
-// chatHeaders chat 出站头（含会话头族）。
-func (p *Provider) chatHeaders(req *http.Request, a *model.Account) {
+// chatHeaders chat 出站头（含会话头族）。convID 为 32 位 hex 对话标识，
+// 同一对话的多轮请求保持不变以命中上游网关会话亲和路由，单次请求 ID 仍每轮独立。
+func (p *Provider) chatHeaders(req *http.Request, a *model.Account, convID string) {
 	p.commonHeaders(req, a)
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+a.AccessToken)
@@ -245,9 +246,12 @@ func (p *Provider) chatHeaders(req *http.Request, a *model.Account) {
 	req.Header.Set("X-IDE-Type", "WorkBuddy")
 	req.Header.Set("X-IDE-Version", clientVersion)
 	req.Header.Set("X-Product", "WorkBuddy")
-	// 会话头族（32 hex）
+	// 会话头族（32 hex）：X-Conversation-ID 按会话恒定，其余请求级追踪头每轮独立
+	if convID == "" {
+		convID = randHex(16)
+	}
 	msgID := randHex(16)
-	req.Header.Set("X-Conversation-ID", randHex(16))
+	req.Header.Set("X-Conversation-ID", convID)
 	req.Header.Set("X-Conversation-Request-ID", msgID)
 	req.Header.Set("X-Conversation-Message-ID", msgID)
 	req.Header.Set("X-Request-ID", msgID)
@@ -1296,13 +1300,19 @@ func (p *Provider) ChatStream(ctx context.Context, a *model.Account, modelName s
 	if json.Unmarshal(body, &probe) == nil {
 		wantStream = probe.Stream
 	}
-	// 改写：模型名覆盖 + 强制流式 + 注入 prompt_cache_key（命中上游前缀缓存，显著降费）
-	body = rewriteChatBody(body, modelName, a.UID)
+	// 派生稳定的会话级 32 位 hex：同一对话恒定 X-Conversation-ID 与独立 prompt_cache_key，
+	// 既保住上游推理节点 KV 亲和，又避免同账号多窗口/子 Agent 共用单键互相冲刷缓存。
+	convID, deterministicConv := conversationID(a.UID, provider.SessionKeyFromContext(ctx), body)
+	cacheConvID := ""
+	if deterministicConv {
+		cacheConvID = convID
+	}
+	body = rewriteChatBody(body, modelName, a.UID, cacheConvID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, chatBase(a)+"/v2/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
-	p.chatHeaders(req, a)
+	p.chatHeaders(req, a, convID)
 	client := &http.Client{Timeout: 0}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1447,8 +1457,103 @@ func (p *Provider) measuredRateFor(uid, modelName string) string {
 	return p.measuredRates[uid][modelName]
 }
 
-// rewriteChatBody 模型名覆盖 + 强制 stream + prompt_cache_key 注入。
-func rewriteChatBody(body []byte, modelName, uid string) []byte {
+// conversationID 派生对话级 32 位小写 hex（与官方 X-Conversation-ID 格式一致）。
+// 返回 (convID, deterministic)：当存在稳定会话种子时 deterministic=true，可用于构造 prompt_cache_key；
+// 完全无种子时退回随机 32 hex（deterministic=false）。
+func conversationID(uid, sessionKey string, body []byte) (string, bool) {
+	seed := strings.TrimSpace(sessionKey)
+	if seed == "" {
+		seed = fallbackBodySeed(body)
+	}
+	if seed == "" {
+		return randHex(16), false
+	}
+	sum := sha256.Sum256([]byte("wb2a:conv:" + uid + ":" + seed))
+	return hex.EncodeToString(sum[:16]), true
+}
+
+// fallbackBodySeed 在未走网关上下文直调 ChatStream 时，从请求体提取最小稳定种子。
+func fallbackBodySeed(body []byte) string {
+	var probe struct {
+		PromptCacheKey string `json:"prompt_cache_key"`
+		User           string `json:"user"`
+		Messages       []struct {
+			Role    string `json:"role"`
+			Content any    `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(body, &probe) != nil {
+		return ""
+	}
+	if v := strings.TrimSpace(probe.PromptCacheKey); v != "" {
+		return "pck:" + v
+	}
+	var sys, firstUser string
+	for _, m := range probe.Messages {
+		txt := extractAnyText(m.Content)
+		if (m.Role == "system" || m.Role == "developer") && firstUser == "" {
+			if txt != "" {
+				sys += txt + "\n"
+			}
+			continue
+		}
+		if m.Role == "user" && txt != "" {
+			firstUser = txt
+			break
+		}
+	}
+	if firstUser != "" {
+		return "msg:" + probe.User + "\x00" + sys + "\x00" + firstUser
+	}
+	if v := strings.TrimSpace(probe.User); v != "" {
+		return "user:" + v
+	}
+	return ""
+}
+
+func extractAnyText(content any) string {
+	switch c := content.(type) {
+	case string:
+		return strings.TrimSpace(c)
+	case []any:
+		var parts []string
+		for _, item := range c {
+			if m, ok := item.(map[string]any); ok {
+				if t, ok := m["text"].(string); ok && strings.TrimSpace(t) != "" {
+					parts = append(parts, strings.TrimSpace(t))
+				}
+			}
+		}
+		return strings.Join(parts, "\n")
+	default:
+		return ""
+	}
+}
+
+// isOpenAIGPTModel 判断是否为 OpenAI 原生 GPT / o 系列模型（国际版可能路由到该族，不接受历史消息带 reasoning_content）。
+func isOpenAIGPTModel(modelName string) bool {
+	m := strings.ToLower(strings.TrimSpace(modelName))
+	return strings.HasPrefix(m, "gpt-") ||
+		strings.HasPrefix(m, "o1") ||
+		strings.HasPrefix(m, "o3") ||
+		strings.HasPrefix(m, "o4")
+}
+
+// stripAssistantReasoning 移除 messages[].reasoning_content（仅针对不接受该字段的 GPT/o 系模型）。
+func stripAssistantReasoning(obj map[string]any) {
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		return
+	}
+	for _, item := range msgs {
+		if m, ok := item.(map[string]any); ok {
+			delete(m, "reasoning_content")
+		}
+	}
+}
+
+// rewriteChatBody 模型名覆盖 + 强制 stream + 会话级 prompt_cache_key 注入。
+func rewriteChatBody(body []byte, modelName, uid, convID string) []byte {
 	var obj map[string]any
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return body
@@ -1458,8 +1563,19 @@ func rewriteChatBody(body []byte, modelName, uid string) []byte {
 	}
 	obj["stream"] = true
 	obj["stream_options"] = map[string]any{"include_usage": true} // 让上游 SSE 带 usage，费用统计才不为 0
-	if _, exists := obj["prompt_cache_key"]; !exists {
-		obj["prompt_cache_key"] = "chinacpa:" + uid
+	if cur, ok := obj["prompt_cache_key"].(string); !ok || strings.TrimSpace(cur) == "" {
+		if convID != "" {
+			// 恒 41 字符（chinacpa:<32hex>），低于上游 64 字符上限，且按「账号+会话」严格隔离
+			obj["prompt_cache_key"] = "chinacpa:" + convID
+		} else {
+			obj["prompt_cache_key"] = "chinacpa:" + uid
+		}
+	} else if len(cur) > 64 {
+		sum := sha256.Sum256([]byte("wb2a:pck:" + uid + ":" + cur))
+		obj["prompt_cache_key"] = "chinacpa:" + hex.EncodeToString(sum[:16])
+	}
+	if isOpenAIGPTModel(modelName) {
+		stripAssistantReasoning(obj)
 	}
 	// 上游校验器拒收 draft-07 元组 items（HTTP 400 code=11129），改写为等价 anyOf；
 	// 深层嵌套正则 pattern（ZCode REA 插件的环境键校验，实测同样触发 11129）直接删除

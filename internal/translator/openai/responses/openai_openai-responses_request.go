@@ -506,6 +506,12 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 		}
 	}
 
+	if user := root.Get("user"); user.Exists() && user.Type == gjson.String {
+		if u := strings.TrimSpace(user.String()); u != "" {
+			out, _ = sjson.SetBytes(out, "user", u)
+		}
+	}
+
 	return out, drops.Err()
 }
 

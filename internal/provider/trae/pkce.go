@@ -7,9 +7,9 @@ import (
 	"errors"
 )
 
-// pkceVerifier returns a fresh RFC 7636 code verifier.
+// pkceVerifier returns a fresh RFC 7636 code verifier (48 bytes, aligned with Trae CN 3.4.28).
 func pkceVerifier() (string, error) {
-	raw := make([]byte, 32)
+	raw := make([]byte, 48)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}

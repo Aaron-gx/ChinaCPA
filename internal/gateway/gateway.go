@@ -7,11 +7,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +25,8 @@ import (
 	"chinacpa/internal/provider"
 	"chinacpa/internal/reqlog"
 	"chinacpa/internal/usage"
+	"chinacpa/internal/util"
+	"github.com/tidwall/gjson"
 )
 
 // Gateway 网关。
@@ -205,27 +210,149 @@ type replayRC struct {
 func (p *replayRC) Read(b []byte) (int, error) { return p.r.Read(b) }
 func (p *replayRC) Close() error               { return p.closer.Close() }
 
-// sessionKeyOf 从请求体提取会话标识（黏性选号用）：
-// OpenAI 的 prompt_cache_key / user，Claude 的 metadata.user_id。
-func sessionKeyOf(body []byte) string {
-	var probe struct {
-		PromptCacheKey string `json:"prompt_cache_key"`
-		User           string `json:"user"`
-		Metadata       struct {
-			UserID string `json:"user_id"`
-		} `json:"metadata"`
+// sessionKeyOfRequest 从请求头与请求体提取「对话级」稳定标识（账号池黏性选号 + 下游会话缓存隔离用）：
+//  1. 显式会话/缓存键优先：请求头 X-Conversation-ID / Conversation-Id，
+//     请求体 prompt_cache_key / conversation_id / conversation.id / session_id / sessionId。
+//  2. 对话起点锚点：ZCode / Claude Code 等客户端在多窗口、子 Agent、后台标题生成中常复用同一个
+//     metadata.user_id（或完全不传 user_id），仅靠 user_id 会导致多会话挤在同一账号互相冲刷缓存；
+//     因此将 user_id/user 与「去除动态归属头后的 system + 首条 user 消息」组合哈希，保证同一对话
+//     跨百轮恒定、不同窗口/子 Agent 自动隔离并分流到空闲账号。
+func sessionKeyOfRequest(r *http.Request, body []byte) string {
+	if r != nil {
+		for _, h := range []string{"X-Conversation-ID", "Conversation-Id"} {
+			if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
+				return "cid:" + v
+			}
+		}
 	}
-	if json.Unmarshal(body, &probe) != nil {
+	return sessionKeyOf(body)
+}
+
+// sessionKeyOf 从请求体提取对话级稳定标识。
+func sessionKeyOf(body []byte) string {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return ""
 	}
-	if probe.PromptCacheKey != "" {
-		return "pck:" + probe.PromptCacheKey
+	root := gjson.ParseBytes(body)
+	if v := strings.TrimSpace(root.Get("prompt_cache_key").String()); v != "" {
+		return "pck:" + v
 	}
-	if probe.Metadata.UserID != "" {
-		return "uid:" + probe.Metadata.UserID
+	for _, path := range []string{"conversation_id", "conversation.id", "session_id", "sessionId"} {
+		if v := strings.TrimSpace(root.Get(path).String()); v != "" {
+			return "cid:" + v
+		}
 	}
-	if probe.User != "" {
-		return "user:" + probe.User
+	userScope := strings.TrimSpace(root.Get("metadata.user_id").String())
+	if userScope == "" {
+		userScope = strings.TrimSpace(root.Get("user").String())
+	}
+	sysAnchor, firstUser := extractConversationAnchor(root)
+	if firstUser != "" {
+		sum := sha256.Sum256([]byte("cpa:conv:" + userScope + "\x00" + sysAnchor + "\x00" + firstUser))
+		return "conv:" + hex.EncodeToString(sum[:16])
+	}
+	if userScope != "" {
+		return "uid:" + userScope
+	}
+	return ""
+}
+
+// extractConversationAnchor 提取对话起点锚点（稳定的 system 指令 + 首条真实 user 消息文本）。
+// 自动跳过 Claude Code 每轮变化的 x-anthropic-billing-header 归属块。
+func extractConversationAnchor(root gjson.Result) (sysText, firstUser string) {
+	var sysParts []string
+	appendSys := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && !util.IsClaudeCodeAttributionSystemText(s) {
+			sysParts = append(sysParts, s)
+		}
+	}
+	if inst := root.Get("instructions"); inst.Exists() && inst.Type == gjson.String {
+		appendSys(inst.String())
+	}
+	if sys := root.Get("system"); sys.Exists() {
+		if sys.Type == gjson.String {
+			appendSys(sys.String())
+		} else if sys.IsArray() {
+			sys.ForEach(func(_, item gjson.Result) bool {
+				if item.Type == gjson.String {
+					appendSys(item.String())
+				} else if item.Get("type").String() == "text" {
+					appendSys(item.Get("text").String())
+				}
+				return true
+			})
+		}
+	}
+	if msgs := root.Get("messages"); msgs.IsArray() {
+		inLeadingSys := true
+		msgs.ForEach(func(_, m gjson.Result) bool {
+			role := strings.ToLower(strings.TrimSpace(m.Get("role").String()))
+			if inLeadingSys && (role == "system" || role == "developer") {
+				appendSys(anchorContentText(m.Get("content"), false))
+				return true
+			}
+			inLeadingSys = false
+			if role == "user" && firstUser == "" {
+				firstUser = anchorContentText(m.Get("content"), true)
+				if firstUser != "" {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	if firstUser == "" {
+		if inp := root.Get("input"); inp.Exists() {
+			if inp.Type == gjson.String {
+				firstUser = strings.TrimSpace(inp.String())
+			} else if inp.IsArray() {
+				inp.ForEach(func(_, item gjson.Result) bool {
+					role := strings.ToLower(strings.TrimSpace(item.Get("role").String()))
+					typ := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
+					if role == "user" || (role == "" && typ == "message") {
+						firstUser = anchorContentText(item.Get("content"), true)
+						if firstUser != "" {
+							return false
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+	return strings.Join(sysParts, "\n"), firstUser
+}
+
+func anchorContentText(content gjson.Result, fallbackRawLen bool) string {
+	if !content.Exists() {
+		return ""
+	}
+	if content.Type == gjson.String {
+		return strings.TrimSpace(content.String())
+	}
+	if !content.IsArray() {
+		return ""
+	}
+	var parts []string
+	content.ForEach(func(_, p gjson.Result) bool {
+		switch p.Get("type").String() {
+		case "text", "input_text", "output_text", "":
+			if p.Type == gjson.String {
+				if t := strings.TrimSpace(p.String()); t != "" && !util.IsClaudeCodeAttributionSystemText(t) {
+					parts = append(parts, t)
+				}
+			} else if t := strings.TrimSpace(p.Get("text").String()); t != "" && !util.IsClaudeCodeAttributionSystemText(t) {
+				parts = append(parts, t)
+			}
+		}
+		return true
+	})
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n")
+	}
+	if fallbackRawLen && len(content.Raw) > 2 {
+		return "rawlen:" + strconv.Itoa(len(content.Raw))
 	}
 	return ""
 }
@@ -261,7 +388,8 @@ func (g *Gateway) tryProviderStream(ctx context.Context, pid, mname string, body
 			addTrail(a.UID, lastErr.Error())
 			continue
 		}
-		res, cerr := pr.ChatStream(ctx, a, mname, body)
+		pctx := provider.WithSessionKey(ctx, sessionKey)
+		res, cerr := pr.ChatStream(pctx, a, mname, body)
 		if cerr != nil {
 			g.pool.MarkError(a, mname, cerr)
 			lastErr = provider.AsError(cerr)
@@ -369,8 +497,20 @@ func (g *Gateway) callRoutedStream(ctx context.Context, w http.ResponseWriter, r
 	status := http.StatusBadGateway
 	if lastStatus > 0 {
 		status = lastStatus
+	} else if lastErr != nil && lastErr.Status > 0 {
+		status = lastErr.Status
 	}
-	writeErr(w, status, "upstream_error", msg)
+	if proto == "messages" {
+		anthType := "api_error"
+		if status == http.StatusBadRequest {
+			anthType = "invalid_request_error"
+		} else if status == http.StatusTooManyRequests {
+			anthType = "rate_limit_error"
+		}
+		writeAnthropicErr(w, status, anthType, msg)
+	} else {
+		writeErr(w, status, "upstream_error", msg)
+	}
 	g.logReq(proto, route.Public, "", "", client, false, nil, false, msg, attempts, 0, time.Since(t0).Milliseconds(), "", "")
 	return nil
 }
@@ -522,7 +662,8 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_json", "请求体不是合法 JSON")
 		return
 	}
-	route, err := g.pool.ResolveRoute(r.Context(), cr.Model)
+	skey := sessionKeyOfRequest(r, body)
+	route, err := g.pool.ResolveRouteWithSession(r.Context(), cr.Model, skey)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "model_not_found", err.Error())
 		return
@@ -539,7 +680,7 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t0 := time.Now()
-	st := g.callRoutedStream(r.Context(), w, route, body, "chat", sessionKeyOf(body), clientFromUA(r.Header.Get("User-Agent")))
+	st := g.callRoutedStream(r.Context(), w, route, body, "chat", skey, clientFromUA(r.Header.Get("User-Agent")))
 	if st == nil {
 		return
 	}
@@ -733,6 +874,7 @@ type usageSnapshot struct {
 		CachedTokens int64 `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
 	CacheReadTokens int64 `json:"cache_read_input_tokens"`
+	PromptCacheHit  int64 `json:"prompt_cache_hit_tokens"`
 }
 
 // cacheTokens 缓存命中的输入 tokens。
@@ -740,18 +882,23 @@ func (u *usageSnapshot) cacheTokens() int64 {
 	if u.PromptDetails != nil && u.PromptDetails.CachedTokens > 0 {
 		return u.PromptDetails.CachedTokens
 	}
-	return u.CacheReadTokens
+	if u.CacheReadTokens > 0 {
+		return u.CacheReadTokens
+	}
+	return u.PromptCacheHit
 }
 
 func (g *Gateway) record(pid, uid, model string, u *usageSnapshot) {
-	if u == nil {
-		g.usage.Record(usage.Record{Provider: pid, Account: uid, Model: model})
-	} else {
-		g.usage.Record(usage.Record{
-			Provider: pid, Account: uid, Model: model,
-			PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens,
-			TotalTokens: u.TotalTokens, CacheTokens: u.cacheTokens(),
-		})
+	if g.usage != nil {
+		if u == nil {
+			g.usage.Record(usage.Record{Provider: pid, Account: uid, Model: model})
+		} else {
+			g.usage.Record(usage.Record{
+				Provider: pid, Account: uid, Model: model,
+				PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens,
+				TotalTokens: u.TotalTokens, CacheTokens: u.cacheTokens(),
+			})
+		}
 	}
 	if g.OnUsageRecorded != nil {
 		g.OnUsageRecorded()
@@ -799,7 +946,9 @@ func (u *usageRecorder) Read(p []byte) (int, error) {
 	}
 	if err != nil && !u.recorded.Load() {
 		// 流结束兜底：若无 usage 行，记一次请求数（0 token）
-		u.g.usage.Record(usage.Record{Provider: u.pid, Account: u.uid, Model: u.model})
+		if u.g.usage != nil {
+			u.g.usage.Record(usage.Record{Provider: u.pid, Account: u.uid, Model: u.model})
+		}
 		u.recorded.Store(true)
 	}
 	return n, err
@@ -848,7 +997,9 @@ func (u *usageRecorder) scanLine(line string) {
 
 func (u *usageRecorder) Close() error {
 	if !u.recorded.Load() {
-		u.g.usage.Record(usage.Record{Provider: u.pid, Account: u.uid, Model: u.model})
+		if u.g.usage != nil {
+			u.g.usage.Record(usage.Record{Provider: u.pid, Account: u.uid, Model: u.model})
+		}
 		u.recorded.Store(true)
 	}
 	return u.src.Close()

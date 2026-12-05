@@ -6,11 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"chinacpa/internal/model"
 	"chinacpa/internal/provider"
@@ -507,10 +510,16 @@ func TestResolveModelText(t *testing.T) {
 		{"doubao-fast", "0", 2, 0, "doubao-fast"},
 		{"doubao-chat", "0", 2, 0, "doubao-chat"}, // 向后兼容别名
 		{"doubao-expert", "3", 2, 3, "doubao-expert"},
-		{"doubao-2.1-lite", "seed-lite-7b", 1, 4, "doubao-2.1-lite"},
+		{"doubao-2.1-lite", "seed-lite-7b", 1, 10001, "doubao-2.1-lite"},
 		{"doubao-2.1-pro", "5", 1, 5, "doubao-2.1-pro"},
-		{"doubao-auto", "9", 1, 4, "doubao-auto"},
+		{"doubao-auto", "9", 1, 9, "doubao-auto"},
 		{"Doubao-2.1-Pro", "5", 1, 5, "doubao-2.1-pro"}, // 大小写/归一化
+		{"glm-5.4", "person-glm-5-4", 1, 10001, "glm-5.4"},
+		{"deepseek-v4.1-flash", "person-deepseek-v4-1-flash-261017", 1, 10001, "deepseek-v4.1-flash"},
+		{"qwen-4-max", "person-qwen4-max", 1, 10001, "qwen-4-max"},
+		{"kimi-k3.1-pro-highspeed", "person-kimi-k3-1-pro-highspeed-261111", 1, 10001, "kimi-k3.1-pro-highspeed"},
+		{"person-glm-5-4", "person-glm-5-4", 1, 10001, "glm-5.4"},
+		{"person-future-model-270101", "person-future-model-270101", 1, 10001, "person-future-model-270101"},
 	}
 	for _, c := range cases {
 		rm := resolveModel(c.in)
@@ -730,5 +739,1014 @@ func TestCommonQueryMsToken(t *testing.T) {
 	q2 := commonQuery(ids, "fp1", "CN", "tok123")
 	if got := q2.Get("msToken"); got != "tok123" {
 		t.Fatalf("msToken 应为 tok123，实际 %q", got)
+	}
+}
+
+func TestCheckinRecognizesDesktopMainPageFallbackAndCompleteCheckinPage(t *testing.T) {
+	t.Run("fallback to desktop aid=582478 and extract 200 credits from title", func(t *testing.T) {
+		var seenAids []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			aid := r.URL.Query().Get("aid")
+			seenAids = append(seenAids, aid)
+			if r.URL.Path == doubaoLandingPath {
+				if aid != dbDesktopAid {
+					// 模拟网页 aid=497858 下无桌面端签到活动
+					_, _ = io.WriteString(w, `{"code":0,"data":{"chosen_type":0}}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"code":0,"data":{"chosen_type":1,"main_page_info":{"title":"今日签到领 200 额度","content":"额度可用于完成工作任务","buttons":[{"button_id":"b1","button_type":2,"content":"立即签到"}]}}}`)
+				return
+			}
+			if r.URL.Path == doubaoCheckinPath {
+				if aid != dbDesktopAid {
+					t.Errorf("checkin 应沿用命中的桌面端 aid=%s, got %s", dbDesktopAid, aid)
+				}
+				_, _ = io.WriteString(w, `{"code":0,"data":{"checked_in":true}}`)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer server.Close()
+
+		p := New(50, 10)
+		// 验证生产默认域名优先依次尝试豆包桌面端 aid=582478、豆包工作 aid=1044603，最后网页 aid=497858
+		prodQs := p.campaignQueries(&model.Account{UID: "u1", WebCookie: "sessionid=s; s_v_web_id=fp"})
+		if len(prodQs) != 3 || prodQs[0].Get("aid") != dbDesktopAid || prodQs[1].Get("aid") != dbWorkAid || prodQs[2].Get("aid") != dbAid {
+			t.Fatalf("生产环境 campaignQueries 顺序错误: %v", prodQs)
+		}
+		p.apiOrigin, p.http, p.tryDesktopAid = server.URL, server.Client(), true
+		res, err := p.Checkin(context.Background(), &model.Account{UID: "u1", WebCookie: "sessionid=s; s_v_web_id=fp"})
+		if err != nil {
+			t.Fatalf("Checkin error: %v", err)
+		}
+		if !res.OK || res.Already || res.CreditsEarned != 200 {
+			t.Fatalf("unexpected result: %+v (seenAids=%v)", res, seenAids)
+		}
+	})
+
+	t.Run("chosen_type=2 CompleteCheckinPage without checkin button means already signed", func(t *testing.T) {
+		calls := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			_, _ = io.WriteString(w, `{"code":0,"data":{"chosen_type":2,"complete_page_info":{"title":"今日已领 200 额度","buttons":[{"button_id":"go","button_type":1,"content":"去使用"}]}}}`)
+		}))
+		defer server.Close()
+
+		p := New(50, 10)
+		p.apiOrigin, p.http = server.URL, server.Client()
+		res, err := p.Checkin(context.Background(), &model.Account{UID: "u1", WebCookie: "sessionid=s; s_v_web_id=fp"})
+		if err != nil {
+			t.Fatalf("Checkin error: %v", err)
+		}
+		if !res.OK || !res.Already || res.CreditsEarned != 200 || calls != 1 {
+			t.Fatalf("CompleteCheckinPage 应识别为已签且不再调 checkin: res=%+v calls=%d", res, calls)
+		}
+	})
+}
+
+func TestQuotaFetchesRealWorkCredits(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/samantha/aispace/homepage":
+			_, _ = io.WriteString(w, `{"code":0,"data":{"nickname":"仁王祭司","user_id":"10086"}}`)
+		case "/commerce/benefit_supply/credit/get_credit_num_optional_tasks":
+			if r.Header.Get("Agw-Js-Conv") != "str" {
+				t.Errorf("缺少 Agw-Js-Conv 头")
+			}
+			_, _ = io.WriteString(w, `{"code":0,"data":{"credit_info":{"total_credit_num":"200"}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	p := New(50, 10)
+	p.apiOrigin, p.http = server.URL, server.Client()
+	q, err := p.Quota(context.Background(), &model.Account{UID: "u-credit", WebCookie: "sessionid=s; s_v_web_id=fp"})
+	if err != nil {
+		t.Fatalf("Quota error: %v", err)
+	}
+	if q.Credits != 200 || q.Detail["work_credits"] != int64(200) {
+		t.Fatalf("未正确解析真实工作任务额度: %+v", q)
+	}
+}
+
+func TestThinkingStreamSeparatesReasoningContentFromAnswer(t *testing.T) {
+	sseWithThinking := strings.Join([]string{
+		"event: STREAM_CHUNK",
+		`data: {"patch_op":[{"patch_object":1,"patch_value":{"content_block":[{"block_id":"th-1","parent_id":"","block_type":10040,"content":{}}]}}]}`,
+		"",
+		"event: STREAM_CHUNK",
+		`data: {"patch_op":[{"patch_object":1,"patch_value":{"content_block":[{"block_id":"th-child","parent_id":"th-1","block_type":10000,"content":{"text_block":{"text":"先分析"}}}]}}]}`,
+		"",
+		"event: CHUNK_DELTA",
+		`data: {"text":"问题"}`,
+		"",
+		"event: STREAM_CHUNK",
+		`data: {"patch_op":[{"patch_object":1,"patch_value":{"content_block":[{"block_id":"ans-1","parent_id":"","block_type":10000,"content":{"text_block":{"text":"答案"}}}]}}]}`,
+		"",
+		"event: CHUNK_DELTA",
+		`data: {"text":"是42"}`,
+		"",
+		"event: SSE_REPLY_END",
+		`data: {"end_type":1,"msg_finish_attr":{"brief":"答案是42"}}`,
+		"",
+	}, "\n")
+
+	live := &liveAck{
+		ack:  &sseAck{ConversationID: "conv-think"},
+		read: bufio.NewReader(strings.NewReader(sseWithThinking)),
+		body: io.NopCloser(bytes.NewReader(nil)),
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		(&Provider{}).streamInline(context.Background(), live, "doubao-expert", pw)
+	}()
+	raw, err := io.ReadAll(pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotText, gotReason strings.Builder
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk) == nil && len(chunk.Choices) > 0 {
+			gotText.WriteString(chunk.Choices[0].Delta.Content)
+			gotReason.WriteString(chunk.Choices[0].Delta.ReasoningContent)
+		}
+	}
+	if gotReason.String() != "先分析问题" {
+		t.Fatalf("reasoning_content=%q, want 先分析问题", gotReason.String())
+	}
+	if gotText.String() != "答案是42" {
+		t.Fatalf("content=%q, want 答案是42", gotText.String())
+	}
+}
+
+func TestChatStreamAsyncChunkStreamAndToolCalls(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/chat/completion":
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode completion body: %v", err)
+			}
+			ext, _ := payload["ext"].(map[string]any)
+			if ext["commerce_credit_config_enable"] != "1" {
+				t.Errorf("commerce_credit_config_enable 应为 1, got %v", ext["commerce_credit_config_enable"])
+			}
+			opt, _ := payload["option"].(map[string]any)
+			mc, _ := opt["model_config"].(map[string]any)
+			if mc["model_item_key"] != "5" {
+				t.Errorf("option.model_config.model_item_key 应为 5, got %v", mc["model_item_key"])
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"c-pro\",\"section_id\":\"s1\"}}\n\n")
+			_, _ = io.WriteString(w, "event: FETCH_STREAM\ndata: {\"fetch_key\":\"job-pro-1\",\"append_scene\":2}\n\n")
+			_, _ = io.WriteString(w, "event: SSE_REPLY_END\ndata: {\"end_type\":1,\"msg_finish_attr\":{\"brief\":\"\"}}\n\n")
+		case "/chat/async/chunk_stream":
+			var asyncReq struct {
+				TaskID      string `json:"task_id"`
+				AppendScene int    `json:"append_scene"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&asyncReq)
+			if asyncReq.TaskID != "job-pro-1" || asyncReq.AppendScene != 2 {
+				t.Errorf("chunk_stream 参数错误: %+v", asyncReq)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: CHUNK_DELTA\ndata: {\"text\":\"正在查询天气\\n<tool_call>{\\\"name\\\":\\\"get_weather\\\",\\\"arguments\\\":{\\\"city\\\":\\\"Beijing\\\"}}</tool_call>\"}\n\n")
+			_, _ = io.WriteString(w, "event: SSE_REPLY_END\ndata: {\"end_type\":1,\"msg_finish_attr\":{\"brief\":\"\"}}\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	p := New(50, 10)
+	p.apiOrigin = server.URL
+	p.http = server.Client()
+	p.streamHTTP = server.Client()
+
+	acct := &model.Account{UID: "u-pro", WebCookie: "sessionid=s; s_v_web_id=fp"}
+	reqBody := `{
+		"model": "doubao-2.1-pro",
+		"stream": false,
+		"messages": [{"role": "user", "content": "北京天气怎么样？"}],
+		"tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+	}`
+	res, err := p.ChatStream(context.Background(), acct, "doubao-2.1-pro", []byte(reqBody))
+	if err != nil {
+		t.Fatalf("ChatStream non-stream err: %v", err)
+	}
+	raw, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	var nonStreamResp struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content   string `json:"content"`
+				ToolCalls []struct {
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(raw, &nonStreamResp); err != nil {
+		t.Fatalf("parse non-stream: %v (%s)", err, raw)
+	}
+	if len(nonStreamResp.Choices) != 1 || nonStreamResp.Choices[0].FinishReason != "tool_calls" {
+		t.Fatalf("应返回 finish_reason=tool_calls: %s", raw)
+	}
+	tc := nonStreamResp.Choices[0].Message.ToolCalls
+	if len(tc) != 1 || tc[0].Function.Name != "get_weather" || tc[0].Function.Arguments != `{"city":"Beijing"}` {
+		t.Fatalf("工具调用解析错误: %+v", tc)
+	}
+
+	// 再测流式模式
+	streamBody := strings.Replace(reqBody, `"stream": false`, `"stream": true`, 1)
+	sres, err := p.ChatStream(context.Background(), acct, "doubao-2.1-pro", []byte(streamBody))
+	if err != nil {
+		t.Fatalf("ChatStream stream err: %v", err)
+	}
+	sraw, _ := io.ReadAll(sres.Body)
+	sres.Body.Close()
+	sout := string(sraw)
+	if !strings.Contains(sout, `"name":"get_weather"`) || !strings.Contains(sout, `"finish_reason":"tool_calls"`) {
+		t.Fatalf("流式未输出 tool_calls chunk: %s", sout)
+	}
+}
+
+func TestQRLoginTicketGuardAutoRefreshAndErrorSurface(t *testing.T) {
+	const tinyPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+	t.Run("65s auto refresh then confirm with TicketGuard and protected sessionid", func(t *testing.T) {
+		pollSeq := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/chat/":
+				http.SetCookie(w, &http.Cookie{Name: "ttwid", Value: "ttwid_1", Path: "/"})
+				w.WriteHeader(http.StatusOK)
+			case "/passport/safe/csrf_token/":
+				http.SetCookie(w, &http.Cookie{Name: "passport_csrf_token", Value: "csrf_1", Path: "/"})
+				_, _ = io.WriteString(w, `{"message":"success","data":{"passport_csrf_token":"csrf_1"}}`)
+			case "/passport/web/get_qrcode/":
+				if r.URL.Query().Get("account_sdk_source") != "web" {
+					t.Errorf("缺少 account_sdk_source=web: %s", r.URL.RawQuery)
+				}
+				_, _ = io.WriteString(w, `{"message":"success","data":{"error_code":0,"token":"tok_1","qrcode":"`+tinyPNG+`"}}`)
+			case "/passport/web/check_qrconnect/":
+				if r.Header.Get("bd-ticket-guard-version") != "2" || r.Header.Get("bd-ticket-guard-ree-public-key") == "" {
+					t.Errorf("缺少 TicketGuard v2 请求头: %v", r.Header)
+				}
+				pollSeq++
+				switch pollSeq {
+				case 1:
+					// 模拟首张二维码 65s 未扫过期，上游返回新 token 与新图
+					_, _ = io.WriteString(w, `{"message":"success","data":{"error_code":0,"status":"expired","token":"tok_2","qrcode":"data:image/png;base64,`+tinyPNG+`"}}`)
+				case 2:
+					if r.URL.Query().Get("token") != "tok_2" {
+						t.Errorf("续期后应轮询新 token tok_2, got %s", r.URL.Query().Get("token"))
+					}
+					_, _ = io.WriteString(w, `{"message":"success","data":{"error_code":0,"status":"scanned"}}`)
+				default:
+					// 模拟字节 Passport 同时下发有效 sessionid 与空值清理同名项
+					w.Header().Add("Set-Cookie", "sessionid=real_sid_123; Path=/; Domain=.doubao.com")
+					w.Header().Add("Set-Cookie", "sessionid=; Path=/; Max-Age=0")
+					_, _ = io.WriteString(w, `{"message":"success","data":{"error_code":0,"status":"confirmed","user_id_str":"8899","screen_name":"仁王祭司"}}`)
+				}
+			case "/samantha/aispace/homepage":
+				if !strings.Contains(r.Header.Get("Cookie"), "sessionid=real_sid_123") {
+					t.Errorf("sessionid 不应被空值 Set-Cookie 覆盖丢失: %s", r.Header.Get("Cookie"))
+				}
+				_, _ = io.WriteString(w, `{"code":0,"data":{"nickname":"仁王祭司","user_id":"8899"}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		p := New(50, 10)
+		p.apiOrigin, p.http = server.URL, &http.Client{
+			CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
+		}
+		ls, err := p.StartLogin(context.Background(), "http://127.0.0.1:8318")
+		if err != nil {
+			t.Fatalf("StartLogin failed: %v", err)
+		}
+
+		// 第 1 次轮询：触发无感自动续期，QRVersion 升为 2，状态仍为 pending
+		p.qrSessions[ls.ID].lastCheck = time.Time{}
+		r1, err := p.PollLogin(context.Background(), ls)
+		if err != nil || r1.Status != model.LoginPending || r1.QRVersion != 2 {
+			t.Fatalf("期望自动续期 QRVersion=2 pending, got %+v err=%v", r1, err)
+		}
+
+		// 第 2 次轮询：已扫码
+		p.qrSessions[ls.ID].lastCheck = time.Time{}
+		r2, err := p.PollLogin(context.Background(), ls)
+		if err != nil || r2.Status != model.LoginPending || !strings.Contains(r2.Message, "已扫码") {
+			t.Fatalf("期望已扫码提示, got %+v err=%v", r2, err)
+		}
+
+		// 第 3 次轮询：手机确认，成功拿回账号
+		p.qrSessions[ls.ID].lastCheck = time.Time{}
+		r3, err := p.PollLogin(context.Background(), ls)
+		if err != nil || r3.Status != model.LoginDone || r3.Account == nil {
+			t.Fatalf("期望登录完成, got %+v err=%v", r3, err)
+		}
+		if r3.Account.UID != "doubao-8899" || r3.Account.Nickname != "仁王祭司" {
+			t.Fatalf("账号信息错误: %+v", r3.Account)
+		}
+	})
+
+	t.Run("error_code with empty status must fail instead of looping waiting_scan", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/chat/":
+				w.WriteHeader(http.StatusOK)
+			case "/passport/safe/csrf_token/":
+				_, _ = io.WriteString(w, `{"message":"success","data":{"passport_csrf_token":"csrf_1"}}`)
+			case "/passport/web/get_qrcode/":
+				_, _ = io.WriteString(w, `{"message":"success","data":{"error_code":0,"token":"tok_err","qrcode":"`+tinyPNG+`"}}`)
+			case "/passport/web/check_qrconnect/":
+				_, _ = io.WriteString(w, `{"message":"error","data":{"error_code":2046,"description":"本次操作需要安全验证","status":""}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		p := New(50, 10)
+		p.apiOrigin, p.http = server.URL, server.Client()
+		ls, err := p.StartLogin(context.Background(), "http://127.0.0.1:8318")
+		if err != nil {
+			t.Fatalf("StartLogin failed: %v", err)
+		}
+		p.qrSessions[ls.ID].lastCheck = time.Time{}
+		res, err := p.PollLogin(context.Background(), ls)
+		if err != nil || res.Status != model.LoginFailed || !strings.Contains(res.Message, "2046") {
+			t.Fatalf("空 status + error_code=2046 应立即报错而非卡在等待扫码: %+v err=%v", res, err)
+		}
+	})
+}
+
+func TestExtractDoubaoCookieFormats(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "powershell copy",
+			in: `$session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+$session.Cookies.Add((New-Object System.Net.Cookie("ttwid", "tt1", "/", ".doubao.com")))
+$session.Cookies.Add((New-Object System.Net.Cookie("sessionid", "abcdef0123456789abcdef0123456789", "/", ".doubao.com")))`,
+			want: "abcdef0123456789abcdef0123456789",
+		},
+		{
+			name: "curl cmd escaped",
+			in:   "curl ^\"https://www.doubao.com/chat/^\" ^\r\n  -b ^\"ttwid^=1^; sessionid^=11223344556677889900aabbccddeeff^\"",
+			want: "11223344556677889900aabbccddeeff",
+		},
+		{
+			name: "curl bash header",
+			in:   "curl 'https://www.doubao.com/samantha/aispace/homepage' -H 'cookie: ttwid=1; sessionid=aabbccdd11223344aabbccdd11223344'",
+			want: "aabbccdd11223344aabbccdd11223344",
+		},
+		{
+			name: "fetch copy",
+			in:   `fetch("https://www.doubao.com/chat", { "headers": { "cookie": "sessionid=fedcba9876543210fedcba9876543210; s_v_web_id=verify_1" } });`,
+			want: "fedcba9876543210fedcba9876543210",
+		},
+		{
+			name: "raw cookie header with prefix",
+			in:   "Cookie: sessionid=99887766554433221100998877665544; ttwid=abc",
+			want: "99887766554433221100998877665544",
+		},
+		{
+			name: "bare sessionid hex value",
+			in:   "00112233445566778899aabbccddeeff",
+			want: "00112233445566778899aabbccddeeff",
+		},
+		{
+			name: "cookie editor json array",
+			in:   `[{"name":"sessionid","value":"cafebabe00112233cafebabe00112233"},{"name":"ttwid","value":"t2"}]`,
+			want: "cafebabe00112233cafebabe00112233",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ck, _, _, err := extractDoubaoCookie(tc.in)
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if got := cookieValue(ck, "sessionid"); got != tc.want {
+				t.Fatalf("sessionid=%q, want %q (cookieStr=%q)", got, tc.want, ck)
+			}
+		})
+	}
+}
+
+func TestCDPWebSocketAndPollCDPLogin(t *testing.T) {
+	// 搭建本地模拟 CDP 服务（/json/list + RFC 6455 WebSocket 帧收发）与豆包校验端
+	var wsURL string
+	cdpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/json/list":
+			_ = json.NewEncoder(w).Encode([]cdpTargetInfo{
+				{ID: "p1", Type: "page", URL: "https://www.doubao.com/chat/login", WebSocketDebuggerURL: wsURL},
+			})
+		case "/devtools/page/p1":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Fatal("httptest does not support hijack")
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ok\r\n\r\n")
+			_ = rw.Flush()
+			for {
+				var h2 [2]byte
+				if _, err := io.ReadFull(rw, h2[:]); err != nil {
+					return
+				}
+				plen := int(h2[1] & 0x7f)
+				if plen == 126 {
+					var b2 [2]byte
+					_, _ = io.ReadFull(rw, b2[:])
+					plen = int(b2[0])<<8 | int(b2[1])
+				}
+				var mask [4]byte
+				_, _ = io.ReadFull(rw, mask[:])
+				payload := make([]byte, plen)
+				_, _ = io.ReadFull(rw, payload)
+				for i := range payload {
+					payload[i] ^= mask[i&3]
+				}
+				var req struct {
+					ID     int64  `json:"id"`
+					Method string `json:"method"`
+				}
+				_ = json.Unmarshal(payload, &req)
+				var resp string
+				switch req.Method {
+				case "Network.getCookies":
+					resp = `{"id":` + itoa(req.ID) + `,"result":{"cookies":[{"name":"sessionid","value":"cdp_sid_ok"},{"name":"ttwid","value":"tt_cdp"}]}}`
+				case "Runtime.evaluate":
+					resp = `{"id":` + itoa(req.ID) + `,"result":{"result":{"value":"{\"fp\":\"verify_cdp_fp\",\"tea\":\"{\\\"web_id\\\":\\\"7612345678901234567\\\",\\\"user_unique_id\\\":\\\"7123456789012345\\\"}\"}"}}}`
+				case "Browser.close":
+					resp = `{"id":` + itoa(req.ID) + `,"result":{}}`
+				default:
+					resp = `{"id":` + itoa(req.ID) + `,"result":{}}`
+				}
+				// 故意拆成两帧（FIN=0 + FIN=1 continuation）验证分片重组
+				b := []byte(resp)
+				mid := len(b) / 2
+				_, _ = rw.Write([]byte{0x01, byte(mid)})
+				_, _ = rw.Write(b[:mid])
+				rest := b[mid:]
+				if len(rest) < 126 {
+					_, _ = rw.Write([]byte{0x80, byte(len(rest))})
+				} else {
+					_, _ = rw.Write([]byte{0x80, 126, byte(len(rest) >> 8), byte(len(rest))})
+				}
+				_, _ = rw.Write(rest)
+				_ = rw.Flush()
+			}
+		case "/samantha/aispace/homepage":
+			_, _ = io.WriteString(w, `{"code":0,"data":{"nickname":"仁王祭司","user_id":"202688"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cdpSrv.Close()
+
+	u, _ := url.Parse(cdpSrv.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	port, _ := strconv.Atoi(portStr)
+	wsURL = "ws://" + u.Host + "/devtools/page/p1"
+
+	p := New(50, 10)
+	p.apiOrigin = cdpSrv.URL
+	p.http = cdpSrv.Client()
+
+	sess := &qrSession{
+		id:        "cdp-test-1",
+		cookies:   map[string]string{},
+		state:     qrInit,
+		createdAt: time.Now(),
+		cdp: &cdpBrowserSession{
+			port:   port,
+			doneCh: make(chan struct{}),
+		},
+	}
+	res, err := p.pollCDPLogin(context.Background(), sess)
+	if err != nil {
+		t.Fatalf("pollCDPLogin err: %v", err)
+	}
+	if res.Status != model.LoginDone || res.Account == nil {
+		t.Fatalf("expected LoginDone, got %+v", res)
+	}
+	if res.Account.UID != "doubao-202688" || res.Account.Nickname != "仁王祭司" {
+		t.Fatalf("account mismatch: %+v", res.Account)
+	}
+	if cookieValue(res.Account.WebCookie, "sessionid") != "cdp_sid_ok" || cookieValue(res.Account.WebCookie, "s_v_web_id") != "verify_cdp_fp" {
+		t.Fatalf("cookies mismatch: %s", res.Account.WebCookie)
+	}
+}
+
+func TestDoubaoWorkDynamicBriefListAndReasoningEffortRouting(t *testing.T) {
+	var capturedPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/chat/":
+			http.SetCookie(w, &http.Cookie{Name: "ttwid", Value: "anon_ttwid_1", Path: "/"})
+			w.WriteHeader(http.StatusOK)
+		case doubaoBriefListPath:
+			if r.Header.Get("Agw-Js-Conv") != "str" {
+				t.Errorf("brief_list missing Agw-Js-Conv: %v", r.Header)
+			}
+			_, _ = io.WriteString(w, `{
+				"code": 0,
+				"data": {
+					"entry_list": [{
+						"action_bar_key": "coco_deep_thinking",
+						"active_switch_conf": {
+							"switch_type": 1,
+							"menu_conf_v2": {
+								"mode_list": {
+									"item_list": [
+										{"mode_id": "1", "name": "对话", "agent_mode": 2, "conversation_mode": 1},
+										{"mode_id": "3", "name": "工作任务", "agent_mode": 1, "conversation_mode": 2}
+									]
+								},
+								"model_list": {
+									"item_list": [
+										{
+											"item_id": 10001, "mode_id": "3", "model_item_key": "person-glm-5-4",
+											"name": "GLM 5.4", "agent_mode": 1,
+											"tag_list": [{"tag_text": "新上线 0.80x"}],
+											"reasoning_effort_config": {
+												"supported_efforts": [{"effort": 3}, {"effort": 5}, {"effort": 7}],
+												"default_effort": 5
+											}
+										},
+										{
+											"item_id": 10001, "mode_id": "3", "model_item_key": "person-deepseek-v4-2-261220",
+											"name": "DeepSeek V4.2", "agent_mode": 1,
+											"tag_list": [{"tag_text": "限时优惠"}, {"tag_text": "0.02x"}],
+											"reasoning_effort_config": {
+												"supported_efforts": [{"effort": 3}, {"effort": 4}, {"effort": 5}],
+												"default_effort": 5
+											}
+										}
+									]
+								}
+							}
+						}
+					}]
+				}
+			}`)
+		case "/chat/completion":
+			_ = json.NewDecoder(r.Body).Decode(&capturedPayload)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"conv-glm\",\"section_id\":\"s1\"}}\n\n")
+			_, _ = io.WriteString(w, "event: CHUNK_DELTA\ndata: {\"text\":\"GLM 5.4 ok\"}\n\n")
+			_, _ = io.WriteString(w, "event: SSE_REPLY_END\ndata: {\"end_type\":1,\"msg_finish_attr\":{\"brief\":\"GLM 5.4 ok\"}}\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := New(50, 10)
+	p.apiOrigin = srv.URL
+	p.http = srv.Client()
+	p.streamHTTP = srv.Client()
+
+	// 1) 未传账号时也应能自动通过 /chat/ 拿 ttwid 并拉取实时模型目录（含新上线 DeepSeek V4.2 与倍率）
+	models, err := p.Models(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Models failed: %v", err)
+	}
+	byID := map[string]model.ModelInfo{}
+	for _, m := range models {
+		byID[m.ID] = m
+	}
+	if got := byID["glm-5.4"]; got.Credits != "新上线 0.80x" {
+		t.Fatalf("glm-5.4 倍率标签错误: %+v", got)
+	}
+	if got := byID["deepseek-v4.2"]; got.ID != "deepseek-v4.2" || got.Credits != "限时优惠 0.02x" {
+		t.Fatalf("未动态发现新上线模型 deepseek-v4.2: %+v", got)
+	}
+
+	// 2) 调用 glm-5.4 并传入 reasoning_effort="medium"（枚举 4，GLM 5.4 仅支持 [3,5,7]，应收敛到 5）
+	acct := &model.Account{UID: "u-work", WebCookie: "sessionid=s; ttwid=t1; s_v_web_id=fp"}
+	reqBody := `{"model":"glm-5.4","stream":false,"reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]}`
+	res, err := p.ChatStream(context.Background(), acct, "glm-5.4", []byte(reqBody))
+	if err != nil {
+		t.Fatalf("ChatStream glm-5.4 err: %v", err)
+	}
+	res.Body.Close()
+
+	opt, _ := capturedPayload["option"].(map[string]any)
+	if opt["need_deep_think"] != float64(10001) || opt["conversation_mode"] != float64(2) || opt["agent_mode"] != float64(1) {
+		t.Fatalf("uplink V2 option 顶层字段不匹配: %+v", opt)
+	}
+	mc, _ := opt["model_config"].(map[string]any)
+	if mc["model_item_key"] != "person-glm-5-4" || mc["reasoning_effort"] != float64(5) {
+		t.Fatalf("model_config 错误（medium=4 应收敛到支持档位 5）: %+v", mc)
+	}
+	agg, _ := opt["aggregate_params"].(map[string]any)
+	if agg["mode_id"] != "3" || agg["conversation_mode"] != "2" || agg["reasoning_effort"] != "5" {
+		t.Fatalf("aggregate_params 错误: %+v", agg)
+	}
+	initExt, _ := opt["conversation_init_ext"].(map[string]any)
+	if initExt["mode_id"] != "3" || initExt["reasoning_effort"] != "5" {
+		t.Fatalf("conversation_init_ext 错误: %+v", initExt)
+	}
+	ext, _ := capturedPayload["ext"].(map[string]any)
+	if ext["use_deep_think"] != "10001" || ext["agent_mode"] != "1" || ext["commerce_credit_config_enable"] != "1" {
+		t.Fatalf("ext 字段不匹配: %+v", ext)
+	}
+}
+
+func TestCheckinChosenType3DailySigninCardAndQuotaRecords(t *testing.T) {
+	t.Run("chosen_type=3 daily_signin card with font highlight tag claims +200", func(t *testing.T) {
+		var checkinBody string
+		var seenUA string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/passport/account/info/v2/":
+				_, _ = io.WriteString(w, `{"message":"success","data":{"user_id_str":"2245649","screen_name":"仁王祭司"}}`)
+			case doubaoLandingPath:
+				if r.URL.Query().Get("aid") != dbDesktopAid {
+					_, _ = io.WriteString(w, `{"code":0,"data":{"chosen_type":0,"landing_cards":[]}}`)
+					return
+				}
+				seenUA = r.Header.Get("User-Agent")
+				raw, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(raw), "target_card_group_id") {
+					_, _ = io.WriteString(w, `{"code":0,"data":{"chosen_type":0,"landing_cards":[]}}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"code":0,"data":{"chosen_type":3,"landing_cards":[{"CardStyle":1,"card_code":"daily_signin","card_id":"c_123","title":"今日签到领 <font type='highlight'>200</font> 额度","subtitle":"额度可用于完成工作任务","buttons":[{"button_id":"checkin","button_style":2,"content":"立即签到","interaction_type":2}]}]}}`)
+			case doubaoBasicLaunchPath:
+				_, _ = io.WriteString(w, `{"code":0,"data":{"ug_campaign_info":{"campaign_group_code":"pc_incentive_task_mvp_v3"}}}`)
+			case doubaoCheckinPath:
+				raw, _ := io.ReadAll(r.Body)
+				checkinBody = strings.TrimSpace(string(raw))
+				_, _ = io.WriteString(w, `{"code":0,"data":{"checked_in":true}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		p := New(50, 10)
+		p.apiOrigin, p.http, p.tryDesktopAid = srv.URL, srv.Client(), true
+		acct := &model.Account{UID: "doubao-ecf952b1", WebCookie: "sessionid=s; s_v_web_id=fp"}
+		res, err := p.Checkin(context.Background(), acct)
+		if err != nil {
+			t.Fatalf("Checkin error: %v", err)
+		}
+		if !res.OK || res.Already || res.CreditsEarned != 200 {
+			t.Fatalf("unexpected checkin result: %+v", res)
+		}
+		if checkinBody != `{"scene":"pc_incentive_task_mvp_v3"}` {
+			t.Fatalf("expected pc_incentive_task_mvp_v3 scene for V2 daily_signin card, got %q", checkinBody)
+		}
+		if !strings.Contains(seenUA, "SamanthaDoubao/") {
+			t.Fatalf("desktop checkin must send SamanthaDoubao UA, got %q", seenUA)
+		}
+		if acct.Nickname != "仁王祭司" {
+			t.Fatalf("expected Nickname backfilled to 仁王祭司, got %q", acct.Nickname)
+		}
+	})
+
+	t.Run("chosen_type=0 after client checkin detects today daily_signin in quota records", func(t *testing.T) {
+		nowMs := time.Now().UnixMilli()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/passport/account/info/v2/":
+				_, _ = io.WriteString(w, `{"message":"success","data":{"user_id_str":"2245649","screen_name":"仁王祭司"}}`)
+			case doubaoLandingPath:
+				_, _ = io.WriteString(w, `{"code":0,"data":{"chosen_type":0,"landing_cards":[]}}`)
+			case doubaoQuotaRecordsPath:
+				_, _ = io.WriteString(w, `{"code":0,"data":{"records":[{"amount":"200","create_time_ms":`+itoa(nowMs)+`,"task_code":"daily_signin","task_name":"每日签到"}]}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		p := New(50, 10)
+		p.apiOrigin, p.http, p.tryDesktopAid = srv.URL, srv.Client(), true
+		res, err := p.Checkin(context.Background(), &model.Account{UID: "u1", Nickname: "仁王祭司", WebCookie: "sessionid=s; s_v_web_id=fp"})
+		if err != nil {
+			t.Fatalf("Checkin error: %v", err)
+		}
+		if !res.OK || !res.Already || res.CreditsEarned != 200 {
+			t.Fatalf("expected Already=true +200 from quota records, got %+v", res)
+		}
+	})
+
+	t.Run("710010702 triggers headless CDP auto-checkin and claims +200 on desktop session", func(t *testing.T) {
+		nowMs := time.Now().UnixMilli()
+		cdpClaimed := false
+		var wsURL string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/json/list":
+				_ = json.NewEncoder(w).Encode([]cdpTargetInfo{
+					{ID: "bg", Type: "page", URL: "doubaowork://doubaowork-background/index.html", WebSocketDebuggerURL: "ws://127.0.0.1:1/unused"},
+					{ID: "chat", Type: "page", URL: "doubaowork://doubaowork-chat/chat", WebSocketDebuggerURL: wsURL},
+				})
+			case "/devtools/page/chat":
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Fatal("httptest hijack unsupported")
+				}
+				conn, rw, err := hj.Hijack()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ok\r\n\r\n")
+				_ = rw.Flush()
+				for {
+					var h2 [2]byte
+					if _, err := io.ReadFull(rw, h2[:]); err != nil {
+						return
+					}
+					plen := int(h2[1] & 0x7f)
+					if plen == 126 {
+						var b2 [2]byte
+						_, _ = io.ReadFull(rw, b2[:])
+						plen = int(b2[0])<<8 | int(b2[1])
+					}
+					var mask [4]byte
+					_, _ = io.ReadFull(rw, mask[:])
+					payload := make([]byte, plen)
+					_, _ = io.ReadFull(rw, payload)
+					for i := range payload {
+						payload[i] ^= mask[i&3]
+					}
+					var req struct {
+						ID     int64           `json:"id"`
+						Method string          `json:"method"`
+						Params json.RawMessage `json:"params"`
+					}
+					_ = json.Unmarshal(payload, &req)
+					resp := `{"id":` + itoa(req.ID) + `,"result":{}}`
+					switch req.Method {
+					case "Runtime.evaluate":
+						if strings.Contains(string(req.Params), "立即签到") {
+							cdpClaimed = true
+							resp = `{"id":` + itoa(req.ID) + `,"result":{"result":{"value":"clicked_button:立即签到"}}}`
+						}
+					case "Network.getCookies":
+						resp = `{"id":` + itoa(req.ID) + `,"result":{"cookies":[{"name":"sessionid","value":"desktop_sid_refreshed"},{"name":"s_v_web_id","value":"verify_300538"}]}}`
+					}
+					b := []byte(resp)
+					if len(b) < 126 {
+						_, _ = rw.Write([]byte{0x81, byte(len(b))})
+					} else {
+						_, _ = rw.Write([]byte{0x81, 126, byte(len(b) >> 8), byte(len(b))})
+					}
+					_, _ = rw.Write(b)
+					_ = rw.Flush()
+				}
+			case "/passport/account/info/v2/":
+				_, _ = io.WriteString(w, `{"message":"success","data":{"user_id_str":"2245649","screen_name":"仁王祭司","app_id":1044603,"device_id":3005382623765828}}`)
+			case doubaoLandingPath:
+				if r.URL.Query().Get("aid") == dbDesktopAid && !strings.Contains(func() string { b, _ := io.ReadAll(r.Body); return string(b) }(), "target_card_group_id") {
+					_, _ = io.WriteString(w, `{"code":0,"data":{"chosen_type":3,"landing_cards":[{"CardStyle":1,"card_code":"daily_signin","card_id":"c_123","title":"今日签到领 <font type='highlight'>200</font> 额度","buttons":[{"button_id":"checkin","content":"立即签到","interaction_type":2}]}]}}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"code":0,"data":{"chosen_type":0,"landing_cards":[]}}`)
+			case doubaoBasicLaunchPath:
+				_, _ = io.WriteString(w, `{"code":0,"data":{"ug_campaign_info":{"campaign_group_code":"pc_incentive_task_mvp_v3"}}}`)
+			case doubaoCheckinPath:
+				_, _ = io.WriteString(w, `{"data":null,"code":710010702,"msg":"系统错误","message":"system error"}`)
+			case doubaoQuotaRecordsPath:
+				if cdpClaimed {
+					_, _ = io.WriteString(w, `{"code":0,"data":{"records":[{"amount":"200","create_time_ms":`+itoa(nowMs)+`,"task_code":"daily_signin","task_name":"每日签到"}]}}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"code":0,"data":{"records":[]}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		u, _ := url.Parse(srv.URL)
+		_, portStr, _ := net.SplitHostPort(u.Host)
+		port, _ := strconv.Atoi(portStr)
+		wsURL = "ws://" + u.Host + "/devtools/page/chat"
+
+		p := New(50, 10)
+		p.apiOrigin, p.http, p.tryDesktopAid, p.cdpTestPort = srv.URL, srv.Client(), true, port
+		acct := &model.Account{UID: "doubao-2245649", Nickname: "仁王祭司", WebCookie: "sessionid=old_sid; s_v_web_id=fp"}
+		res, err := p.Checkin(context.Background(), acct)
+		if err != nil {
+			t.Fatalf("Checkin error: %v", err)
+		}
+		if !res.OK || res.Already || res.Info || res.CreditsEarned != 200 {
+			t.Fatalf("expected automatic OK=true +200 via CDP fallback, got %+v", res)
+		}
+		if cookieValue(acct.WebCookie, "sessionid") != "desktop_sid_refreshed" {
+			t.Fatalf("expected refreshed sessionid cookie persisted, got %s", acct.WebCookie)
+		}
+	})
+
+	t.Run("710010702 with legacy web session app_id=497858 prompts 1-time QR upgrade", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/passport/account/info/v2/":
+				_, _ = io.WriteString(w, `{"message":"success","data":{"user_id_str":"2245649","screen_name":"仁王祭司","app_id":497858,"device_id":0}}`)
+			case doubaoLandingPath:
+				if r.URL.Query().Get("aid") == dbDesktopAid && !strings.Contains(func() string { b, _ := io.ReadAll(r.Body); return string(b) }(), "target_card_group_id") {
+					_, _ = io.WriteString(w, `{"code":0,"data":{"chosen_type":3,"landing_cards":[{"CardStyle":1,"card_code":"daily_signin","card_id":"c_123","title":"今日签到领 <font type='highlight'>200</font> 额度","buttons":[{"button_id":"checkin","content":"立即签到","interaction_type":2}]}]}}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"code":0,"data":{"chosen_type":0,"landing_cards":[]}}`)
+			case doubaoBasicLaunchPath:
+				_, _ = io.WriteString(w, `{"code":0,"data":{"ug_campaign_info":{"campaign_group_code":"pc_incentive_task_mvp_v3"}}}`)
+			case doubaoCheckinPath:
+				_, _ = io.WriteString(w, `{"data":null,"code":710010702,"msg":"系统错误","message":"system error"}`)
+			case doubaoQuotaRecordsPath:
+				_, _ = io.WriteString(w, `{"code":0,"data":{"records":[]}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		p := New(50, 10)
+		p.apiOrigin, p.http, p.tryDesktopAid = srv.URL, srv.Client(), true
+		res, err := p.Checkin(context.Background(), &model.Account{UID: "doubao-ecf952b1", Nickname: "仁王祭司", WebCookie: "sessionid=s; s_v_web_id=fp"})
+		if err != nil {
+			t.Fatalf("Checkin error: %v", err)
+		}
+		if res.OK || res.Info || !strings.Contains(res.Message, "重扫一次") {
+			t.Fatalf("expected OK=false upgrade guidance for legacy web session, got %+v", res)
+		}
+	})
+}
+
+func TestQuotaSummaryCommaNumbersAndPassportProfile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/samantha/aispace/homepage":
+			_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+		case "/passport/account/info/v2/":
+			_, _ = io.WriteString(w, `{"message":"success","data":{"user_id_str":"2245649145796708","screen_name":"仁王祭司"}}`)
+		case "/alice/commerce/sale/subscription/quota/summary/":
+			_, _ = io.WriteString(w, `{"code":0,"data":{"quota_remaining_amount":"9,733","incentive_quota_section":{"entitlement_count":10},"quota_blance_usage":[{"category":1,"total_amount":"9,000","used_amount":"0"},{"category":3,"total_amount":"2,200","used_amount":"1,467"}]}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := New(50, 10)
+	p.apiOrigin, p.http = srv.URL, srv.Client()
+	acct := &model.Account{UID: "doubao-ecf952b1", WebCookie: "sessionid=s; s_v_web_id=fp"}
+	q, err := p.Quota(context.Background(), acct)
+	if err != nil {
+		t.Fatalf("Quota error: %v", err)
+	}
+	if acct.Nickname != "仁王祭司" {
+		t.Fatalf("Nickname=%q, want 仁王祭司", acct.Nickname)
+	}
+	if q.Credits != 9733 || q.Detail["work_credits"] != int64(9733) || q.Detail["work_limit"] != int64(11200) || q.Detail["work_used"] != int64(1467) {
+		t.Fatalf("unexpected quota detail: %+v", q)
+	}
+}
+
+func TestBuildPromptCompactsMassiveMCPToolsAndLongMultiTurnHistory(t *testing.T) {
+	// 模拟 ZCode 挂载多个 MCP 服务（35 内置工具 + 285 MCP 工具 = 320 工具，原始 JSON 超 420KB）
+	tools := make([]chatTool, 0, 320)
+	longManual := strings.Repeat("Detailed usage documentation with examples and edge cases. ", 25)
+	for i := 0; i < 320; i++ {
+		name := "ReadFile"
+		if i > 0 && i < 35 {
+			name = "BuiltinTool_" + itoa(int64(i))
+		} else if i >= 35 {
+			name = "mcp__server_" + itoa(int64(i%8)) + "__action_" + itoa(int64(i))
+		}
+		var tk chatTool
+		tk.Type = "function"
+		tk.Function.Name = name
+		tk.Function.Description = "Execute " + name + " operation.\n\nExamples:\n" + longManual
+		tk.Function.Parameters = json.RawMessage(`{
+			"type":"object",
+			"properties":{
+				"path":{"type":"string","description":"` + longManual + `"},
+				"limit":{"type":"integer","description":"max lines"}
+			},
+			"required":["path"]
+		}`)
+		tools = append(tools, tk)
+	}
+
+	// 构造 30 轮含大体积历史工具输出的多轮对话（原始总长超 380K 字符）
+	var msgs []chatMessage
+	msgs = append(msgs, chatMessage{Role: "system", Content: json.RawMessage(`"You are ZCode coding assistant."`)})
+	msgs = append(msgs, chatMessage{Role: "user", Content: json.RawMessage(`"我的项目代号是 PHOENIX-2026，请帮我分析代码库"`)} )
+	bigOutput := strings.Repeat("func exampleLine() { /* large file body */ }\n", 320)
+	for turn := 0; turn < 25; turn++ {
+		asst := chatMessage{Role: "assistant", Content: json.RawMessage(`""`)}
+		asst.ToolCalls = append(asst.ToolCalls, struct {
+			ID       string `json:"id"`
+			Type     string `json:"type"`
+			Function struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			} `json:"function"`
+		}{ID: "call_" + itoa(int64(turn)), Type: "function"})
+		asst.ToolCalls[0].Function.Name = "ReadFile"
+		asst.ToolCalls[0].Function.Arguments = `{"path":"pkg/file_` + itoa(int64(turn)) + `.go"}`
+		msgs = append(msgs, asst)
+		msgs = append(msgs, chatMessage{
+			Role:       "tool",
+			ToolCallID: "call_" + itoa(int64(turn)),
+			Name:       "ReadFile",
+			Content:    json.RawMessage(strconv.Quote(bigOutput)),
+		})
+	}
+	msgs = append(msgs, chatMessage{Role: "system", Content: json.RawMessage(`"The user switched to summary mode."`)})
+	msgs = append(msgs, chatMessage{Role: "user", Content: json.RawMessage(`"现在总结项目代号并调用 mcp__server_3__action_299"`)} )
+
+	prompt := buildPrompt(msgs, tools, nil)
+	runeLen := len([]rune(prompt))
+	if runeLen > maxDoubaoPromptRunes {
+		t.Fatalf("压缩后提示词长度 %d 仍超过安全上限 %d", runeLen, maxDoubaoPromptRunes)
+	}
+	// 全部 320 个工具名称必须完整保留，确保任意长尾 MCP 工具仍可被模型准确调用
+	if !strings.Contains(prompt, `"mcp__server_7__action_319"`) || !strings.Contains(prompt, `"BuiltinTool_34"`) {
+		t.Fatalf("分层压缩丢失了工具名")
+	}
+	// 首轮锚点、中途 system 提醒与最新用户提问均应保留，且中途提醒位于对话区内而非顶层 System 头
+	if !strings.Contains(prompt, "PHOENIX-2026") || !strings.Contains(prompt, "[System Reminder]:\nThe user switched to summary mode.") {
+		t.Fatalf("多轮锚点或中途提醒丢失")
+	}
+}
+
+func TestToolStreamFilterStreamsAngleBracketsWithoutFreezing(t *testing.T) {
+	f := newToolStreamFilter(true, true)
+	// 多轮开头若模型误带 Assistant:\n 应被自动剥离
+	if out := f.Feed("Assistant:\n"); out != "" {
+		t.Fatalf("expected empty after stripping role header, got %q", out)
+	}
+	// 普通代码含 '<' 不应冻结流式输出
+	got1 := f.Feed("代码如下：`for i := 0; i < 10; i++` 且 <div>ok</div>\n")
+	if !strings.Contains(got1, "i < 10") || !strings.Contains(got1, "<div>ok</div>") {
+		t.Fatalf("普通 '<' 不应阻塞实时流式输出, got %q", got1)
+	}
+	// 跨分片的真实 <tool_call> 应被完整拦截并解析为结构化调用
+	partA := f.Feed("准备读取文件<tool_")
+	if partA != "准备读取文件" {
+		t.Fatalf("安全前缀应立即输出, got %q", partA)
+	}
+	if mid := f.Feed(`call>{"name":"Read","arguments":{"file_path":"main.go"}}</tool_`); mid != "" {
+		t.Fatalf("未闭合的 <tool_call> 不应泄漏到正文, got %q", mid)
+	}
+	after := f.Feed("call>")
+	if after != "" {
+		t.Fatalf("闭合标签本身不应产生正文, got %q", after)
+	}
+	tail, calls := f.Finish()
+	if tail != "" || len(calls) != 1 || calls[0].Name != "Read" || calls[0].Arguments != `{"file_path":"main.go"}` {
+		t.Fatalf("工具调用解析异常: tail=%q calls=%+v", tail, calls)
+	}
+}
+
+func TestClassifyStreamErrorCodes(t *testing.T) {
+	pe := classifyJSONErrorBody(`{"error_code":710020202,"error_msg":"common invalid param","extra":{"is_replay":"false"}}`)
+	if pe == nil || pe.Kind != provider.ErrClient || pe.Status != 400 {
+		t.Fatalf("710020202 应归类为 ErrClient(400), got %+v", pe)
+	}
+	rateErr := classifyJSONErrorBody(`{"error_code":710022002,"error_msg":"rate limit"}`)
+	if rateErr == nil || rateErr.Kind != provider.ErrRate {
+		t.Fatalf("710022002 应归类为 ErrRate, got %+v", rateErr)
 	}
 }

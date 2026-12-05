@@ -4,6 +4,7 @@ package pool
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"sort"
 	"strings"
 	"sync"
@@ -124,9 +125,50 @@ func (p *Pool) Provider(id string) (provider.Provider, bool) {
 
 func key(a *model.Account) string { return a.Provider + "|" + a.UID }
 
+// isLegacyDoubaoHashUID 识别早期未接入 Passport user_id_str 前生成的 8 位十六进制 Cookie 哈希 UID（如 doubao-ecf952b1）。
+func isLegacyDoubaoHashUID(uid string) bool {
+	if !strings.HasPrefix(uid, "doubao-") {
+		return false
+	}
+	rest := strings.TrimPrefix(uid, "doubao-")
+	if len(rest) != 8 {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // AddAccount 纳管账号（落盘 + 入池）。重新导入同一账号时视为凭证更新，
-// 清除「需重新登录」标记与冷却。
+// 清除「需重新登录」标记与冷却；豆包同昵称重扫升级桌面会话时自动归并旧版 8 位哈希 UID。
 func (p *Pool) AddAccount(a *model.Account) error {
+	var staleLegacyUIDs []string
+	p.mu.Lock()
+	if a.Provider == "doubao" && a.Nickname != "" && !isLegacyDoubaoHashUID(a.UID) && len(strings.TrimPrefix(a.UID, "doubao-")) >= 10 {
+		kept := p.accts[:0]
+		for _, ex := range p.accts {
+			if ex.Provider == "doubao" && ex.UID != a.UID && ex.Nickname == a.Nickname && isLegacyDoubaoHashUID(ex.UID) {
+				if ex.CreatedAt > 0 && (a.CreatedAt == 0 || ex.CreatedAt < a.CreatedAt) {
+					a.CreatedAt = ex.CreatedAt
+				}
+				p.clearCooldownLocked(ex.Provider, ex.UID)
+				staleLegacyUIDs = append(staleLegacyUIDs, ex.UID)
+				continue
+			}
+			kept = append(kept, ex)
+		}
+		p.accts = kept
+	}
+	p.mu.Unlock()
+
+	for _, oldUID := range staleLegacyUIDs {
+		_ = p.store.DeleteAccount("doubao", oldUID)
+	}
+
 	if err := p.store.SaveAccount(a); err != nil {
 		return err
 	}
@@ -690,12 +732,17 @@ type Route struct {
 	Type string
 }
 
-// ResolveRoute 解析请求模型名为路由：
-//   - 发布模型命中 → 渠道列表（priority 严格按配置顺序；round_robin 轮询起点轮转）
+// ResolveRoute 解析请求模型名为路由（无会话上下文时的入口）。
+func (p *Pool) ResolveRoute(ctx context.Context, name string) (*Route, error) {
+	return p.ResolveRouteWithSession(ctx, name, "")
+}
+
+// ResolveRouteWithSession 解析请求模型名为路由：
+//   - 发布模型命中 → 渠道列表（priority 严格按配置顺序；round_robin 在有 sessionKey 时按会话哈希固定起点以保住缓存，无会话时按游标轮转）
 //   - 别名表命中 → 替换后继续
 //   - "provider:model" → 单渠道
 //   - 裸名 → 全平台模型表唯一命中
-func (p *Pool) ResolveRoute(ctx context.Context, name string) (*Route, error) {
+func (p *Pool) ResolveRouteWithSession(ctx context.Context, name, sessionKey string) (*Route, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, fmt.Errorf("缺少 model 参数")
@@ -713,8 +760,12 @@ func (p *Pool) ResolveRoute(ctx context.Context, name string) (*Route, error) {
 				return nil, fmt.Errorf("模型 %q 的渠道均不可用（平台未注册）", name)
 			}
 			if mo.Strategy == pubmodel.StrategyRoundRobin {
-				// 轮询起点轮转：把渠道列表按游标旋转，实现渠道间负载均衡
-				chs = p.rotateChannels(chs)
+				if sessionKey != "" {
+					chs = rotateChannelsBySession(chs, sessionKey)
+				} else {
+					// 无会话标识时按游标旋转，实现渠道间负载均衡
+					chs = p.rotateChannels(chs)
+				}
 			}
 			// priority 策略：严格按用户配置的优先级排序（如：国内优先，国际兜底）
 			return &Route{Public: mo.ID, Channels: chs, Published: true, Type: mo.Type}, nil
@@ -729,6 +780,23 @@ func (p *Pool) ResolveRoute(ctx context.Context, name string) (*Route, error) {
 		return nil, err
 	}
 	return &Route{Public: public, Channels: []ChannelTarget{{PID: pid, Model: mname}}}, nil
+}
+
+// rotateChannelsBySession 按会话哈希确定性旋转渠道起点：同一对话恒走同一首选渠道保住前缀缓存，不同对话均匀分摊。
+func rotateChannelsBySession(chs []ChannelTarget, sessionKey string) []ChannelTarget {
+	if len(chs) <= 1 {
+		return chs
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(sessionKey))
+	rot := int(h.Sum64() % uint64(len(chs)))
+	if rot == 0 {
+		return chs
+	}
+	out := make([]ChannelTarget, 0, len(chs))
+	out = append(out, chs[rot:]...)
+	out = append(out, chs[:rot]...)
+	return out
 }
 
 // rotateChannels 按发布模型级轮询游标旋转渠道列表。
